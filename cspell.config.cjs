@@ -7,5 +7,11 @@ module.exports = {
     ],
     words: [
         ...baseConfig.words,
+        'hardlink',
+        'hardlinked',
+        'hardlinking',
+        'hardlinks',
+        'nmlink',
+        'reflink',
     ],
 };
