@@ -20,7 +20,7 @@ export const nmlinkConfigShape = defineShape({
  *
  * ```ts
  * // nmlink.config.ts
- * import type {NmlinkConfig} from 'nmlink';
+ * import type {NmlinkConfig} from 'node-modules-link';
  *
  * export default {
  *     exclude: [

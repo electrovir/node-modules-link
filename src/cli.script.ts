@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
+import {assert} from '@augment-vir/assert';
 import {getObjectTypedEntries, log} from '@augment-vir/common';
 import {FlagRequirement, parseArgs} from 'cli-vir';
 import {loadConfig} from 'config-vir';
 import {dirname, resolve} from 'node:path';
-import {nmlinkConfigShape} from './nmlink-config.js';
-import {defaultStoreDirPath, nmlink, unlinkPackages} from './nmlink.js';
+import {type NmlinkConfig, nmlinkConfigShape} from './nmlink-config.js';
+import {defaultNodeModulesDirPath, defaultStoreDirPath, nmlink, unlinkPackages} from './nmlink.js';
 
 enum CliCommand {
     Run = 'run',
@@ -27,8 +28,7 @@ const args = parseArgs(
             },
         },
         nodeModulesDirPath: {
-            description:
-                'The node_modules directory whose package folders are deduplicated. Defaults to ./node_modules.',
+            description: `The node_modules directory whose package folders are deduplicated. Defaults to ./${defaultNodeModulesDirPath}.`,
             flag: {
                 valueRequirement: FlagRequirement.Required,
             },
@@ -64,6 +64,11 @@ const args = parseArgs(
     },
 );
 
+/** Fails to compile until every flag (besides `--config`) also has a key in the config file. */
+assert
+    .tsType<keyof NmlinkConfig>()
+    .equals<Exclude<keyof typeof args, 'command' | 'packageNames' | 'config'>>();
+
 async function readConfig(configPath: string) {
     const config = await loadConfig({
         configPath,
@@ -80,7 +85,7 @@ async function readConfig(configPath: string) {
 try {
     const config = args.config ? await readConfig(args.config) : undefined;
     const nodeModulesDirPath =
-        args.nodeModulesDirPath || config?.nodeModulesDirPath || 'node_modules';
+        args.nodeModulesDirPath || config?.nodeModulesDirPath || defaultNodeModulesDirPath;
 
     const commands: Record<CliCommand, () => Promise<void>> = {
         async [CliCommand.Run]() {

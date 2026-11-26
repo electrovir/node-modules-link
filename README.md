@@ -7,7 +7,7 @@ Deduplicates `node_modules` package folders. Like pnpm's store, but for a tree t
 ## Install
 
 ```sh
-npm i -D nmlink
+npm i -D node-modules-link
 ```
 
 ## Usage
@@ -42,7 +42,7 @@ For a typed TypeScript config, use the exported `NmlinkConfig` type:
 
 ```TypeScript
 // nmlink.config.ts
-import type {NmlinkConfig} from 'nmlink';
+import type {NmlinkConfig} from 'node-modules-link';
 
 export default {
     storeDirPath: '../nmlink-store',
@@ -63,7 +63,7 @@ npx nmlink unlink lodash @types/node
 ### API
 
 ```TypeScript
-import {nmlink, unlinkPackages} from 'nmlink';
+import {nmlink, unlinkPackages} from 'node-modules-link';
 
 await nmlink({
     nodeModulesDirPaths: [
@@ -99,3 +99,5 @@ On a volume that can't clone (like ext4 or NTFS), nmlink builds each package fol
 ## The store
 
 The store only grows: nothing removes package versions that no checkout uses anymore. Clones and hardlinks don't depend on the store after they're made, so deleting the whole store is always safe. The next run rebuilds it.
+
+Store entries are trusted by name, without rereading their contents, so anything that can write to the store can change the packages of every checkout that links from it. Keep the store writable only by you.
