@@ -15,7 +15,7 @@ import {
 } from 'node:fs/promises';
 import {join} from 'node:path';
 import {notCommittedDirPath} from './file-paths.mock.js';
-import {nmlink, PackageOutcome, unlinkPackages} from './nmlink.js';
+import {nodeModulesLink, PackageOutcome, unlinkPackages} from './node-modules-link.js';
 import {LinkMethod} from './util/link-folder.js';
 import {hashPackage} from './util/package-snapshot.js';
 
@@ -37,7 +37,7 @@ async function withTestDirs(
     await mkdir(notCommittedDirPath, {
         recursive: true,
     });
-    const testDirPath = await mkdtemp(join(notCommittedDirPath, 'nmlink-test-'));
+    const testDirPath = await mkdtemp(join(notCommittedDirPath, 'node-modules-link-test-'));
     const nodeModulesDirPaths: [
         string,
         string,
@@ -89,7 +89,7 @@ async function withTestDirs(
 /** Windows ignores the permissions these tests rely on to make reads and writes fail. */
 const itWithPermissions = process.platform === 'win32' ? it.skip : it;
 
-describe(nmlink.name, () => {
+describe(nodeModulesLink.name, () => {
     it('stores the first copy of each package folder and clones the rest', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
             const [
@@ -101,7 +101,7 @@ describe(nmlink.name, () => {
             await symlink(join(secondDirPath, 'shared'), join(firstDirPath, 'linked-package'));
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -131,7 +131,7 @@ describe(nmlink.name, () => {
             /** No temporary or moved-aside folders are left behind. */
             assert.deepEquals((await readdir(secondDirPath)).toSorted(), [
                 '.bin',
-                '.nmlink.json',
+                '.node-modules-link.json',
                 '@scope',
                 'shared',
                 'with-nested',
@@ -151,13 +151,13 @@ describe(nmlink.name, () => {
                 linkMethod: LinkMethod.Hardlink,
             };
 
-            assert.deepEquals(await nmlink(runParams), {
+            assert.deepEquals(await nodeModulesLink(runParams), {
                 [PackageOutcome.Stored]: 3,
                 [PackageOutcome.Cloned]: 3,
                 [PackageOutcome.Unchanged]: 0,
                 [PackageOutcome.Skipped]: 0,
             });
-            assert.deepEquals(await nmlink(runParams), {
+            assert.deepEquals(await nodeModulesLink(runParams), {
                 [PackageOutcome.Stored]: 0,
                 [PackageOutcome.Cloned]: 0,
                 [PackageOutcome.Unchanged]: 6,
@@ -177,7 +177,7 @@ describe(nmlink.name, () => {
     it('leaves excluded packages alone', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                     excludedPackageNames: [
@@ -201,7 +201,7 @@ describe(nmlink.name, () => {
                 firstDirPath,
                 secondDirPath,
             ] = nodeModulesDirPaths;
-            await nmlink({
+            await nodeModulesLink({
                 nodeModulesDirPaths,
                 storeDirPath,
                 linkMethod: LinkMethod.Hardlink,
@@ -245,7 +245,7 @@ describe(nmlink.name, () => {
                     'index.js',
                     [
                         '.bin',
-                        '.nmlink.json',
+                        '.node-modules-link.json',
                         '@scope',
                         'shared',
                         'with-nested',
@@ -281,7 +281,7 @@ describe(nmlink.name, () => {
             );
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -338,7 +338,7 @@ describe(nmlink.name, () => {
             );
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths: [
                         nodeModulesDirPaths[0],
                     ],
@@ -361,7 +361,7 @@ describe(nmlink.name, () => {
 
     it('skips package folders an earlier run already handled', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
-            await nmlink({
+            await nodeModulesLink({
                 nodeModulesDirPaths,
                 storeDirPath,
             });
@@ -376,7 +376,7 @@ describe(nmlink.name, () => {
             await symlink('index.js', join(nodeModulesDirPaths[1], 'shared', 'alias.js'));
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -392,18 +392,18 @@ describe(nmlink.name, () => {
 
     it('rereads a package folder that reuses an earlier folder inode', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
-            await nmlink({
+            await nodeModulesLink({
                 nodeModulesDirPaths,
                 storeDirPath,
             });
-            const stateFilePath = join(nodeModulesDirPaths[0], '.nmlink.json');
+            const stateFilePath = join(nodeModulesDirPaths[0], '.node-modules-link.json');
             const state = JSON.parse(await readFile(stateFilePath, 'utf8'));
             /** Stands in for a new folder that got the inode of the one it replaced. */
             state.shared.birthtimeMs -= 1000;
             await writeFile(stateFilePath, JSON.stringify(state));
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -419,7 +419,7 @@ describe(nmlink.name, () => {
 
     it('names each store entry after its contents', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
-            await nmlink({
+            await nodeModulesLink({
                 nodeModulesDirPaths,
                 storeDirPath,
             });
@@ -438,7 +438,7 @@ describe(nmlink.name, () => {
 
     it('rebuilds a deleted store on the next run', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
-            await nmlink({
+            await nodeModulesLink({
                 nodeModulesDirPaths,
                 storeDirPath,
             });
@@ -447,7 +447,7 @@ describe(nmlink.name, () => {
             });
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -464,15 +464,15 @@ describe(nmlink.name, () => {
 
     it('rereads every package folder when the state file is unusable', async () => {
         await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
-            await nmlink({
+            await nodeModulesLink({
                 nodeModulesDirPaths,
                 storeDirPath,
             });
-            await writeFile(join(nodeModulesDirPaths[0], '.nmlink.json'), '{');
-            await writeFile(join(nodeModulesDirPaths[1], '.nmlink.json'), '5');
+            await writeFile(join(nodeModulesDirPaths[0], '.node-modules-link.json'), '{');
+            await writeFile(join(nodeModulesDirPaths[1], '.node-modules-link.json'), '5');
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -493,7 +493,7 @@ describe(nmlink.name, () => {
             });
             try {
                 await assert.throws(
-                    nmlink({
+                    nodeModulesLink({
                         nodeModulesDirPaths,
                         storeDirPath,
                         linkMethod: LinkMethod.Hardlink,
@@ -513,7 +513,7 @@ describe(nmlink.name, () => {
             await chmod(join(nodeModulesDirPaths[0], 'shared', 'index.js'), 0o000);
 
             assert.deepEquals(
-                await nmlink({
+                await nodeModulesLink({
                     nodeModulesDirPaths,
                     storeDirPath,
                 }),
@@ -530,7 +530,7 @@ describe(nmlink.name, () => {
     it('rejects a missing directory', async () => {
         await withTestDirs(async ({storeDirPath}) => {
             await assert.throws(
-                nmlink({
+                nodeModulesLink({
                     nodeModulesDirPaths: [
                         join(storeDirPath, 'does-not-exist'),
                     ],

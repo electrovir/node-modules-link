@@ -1,4 +1,4 @@
-# nmlink
+# node-modules-link
 
 <!-- cspell:words apfs clonefile ntfs -->
 
@@ -27,29 +27,29 @@ npx nmlink --node-modules-dir-path path/to/node_modules --store-dir-path path/to
 Or put those options in a config file (JSON, YAML, TOML, JS, or TS) and pass it with `--config`. Relative paths in it resolve from the config file's directory. Flags on the command line win, and excludes from both are combined.
 
 ```sh
-npx nmlink --config nmlink.json
+npx nmlink --config node-modules-link.json
 ```
 
 ```json
 {
     "exclude": ["lodash"],
     "nodeModulesDirPath": "node_modules",
-    "storeDirPath": "../nmlink-store"
+    "storeDirPath": "../node-modules-link-store"
 }
 ```
 
-For a typed TypeScript config, use the exported `NmlinkConfig` type:
+For a typed TypeScript config, use the exported `NodeModulesLinkConfig` type:
 
 ```TypeScript
-// nmlink.config.ts
-import type {NmlinkConfig} from 'node-modules-link';
+// node-modules-link.config.ts
+import type {NodeModulesLinkConfig} from 'node-modules-link';
 
 export default {
-    storeDirPath: '../nmlink-store',
+    storeDirPath: '../node-modules-link-store',
     exclude: [
         'lodash',
     ],
-} satisfies NmlinkConfig;
+} satisfies NodeModulesLinkConfig;
 ```
 
 ### Patching packages
@@ -63,9 +63,9 @@ npx nmlink unlink lodash @types/node
 ### API
 
 ```TypeScript
-import {nmlink, unlinkPackages} from 'node-modules-link';
+import {nodeModulesLink, unlinkPackages} from 'node-modules-link';
 
-await nmlink({
+await nodeModulesLink({
     nodeModulesDirPaths: [
         'node_modules',
     ],
@@ -82,7 +82,7 @@ await unlinkPackages({
 });
 ```
 
-See https://electrovir.github.io/nmlink for the full API.
+See https://electrovir.github.io/node-modules-link for the full API.
 
 ## How it works
 
@@ -90,10 +90,10 @@ Every top-level package folder (`node_modules/<name>` or `node_modules/@scope/<n
 
 A clone shares disk blocks with the store's copy until either one is written to, so editing a file inside `node_modules` never changes another checkout.
 
-On a volume that can't clone (like ext4 or NTFS), nmlink builds each package folder from hardlinks to the store's files instead. Deleting or replacing files (like npm installs do) still only affects one checkout, but editing a file's contents in place (like `patch-package` does) changes it in every checkout and in the store. Unlink and exclude any package you patch (see [Patching packages](#patching-packages)).
+On a volume that can't clone (like ext4 or NTFS), node-modules-link builds each package folder from hardlinks to the store's files instead. Deleting or replacing files (like npm installs do) still only affects one checkout, but editing a file's contents in place (like `patch-package` does) changes it in every checkout and in the store. Unlink and exclude any package you patch (see [Patching packages](#patching-packages)).
 
 -   Symlinked packages (like npm workspace links) and dot entries (like `.bin`) are left alone.
--   Each `node_modules` directory gets a `.nmlink.json` file so the next run skips folders it already handled.
+-   Each `node_modules` directory gets a `.node-modules-link.json` file so the next run skips folders it already handled.
 -   A package folder that changes or goes missing mid-run (like during a concurrent install), or that can't be fully read or moved, is skipped.
 
 ## The store

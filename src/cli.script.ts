@@ -5,8 +5,16 @@ import {getObjectTypedEntries, log} from '@augment-vir/common';
 import {FlagRequirement, parseArgs} from 'cli-vir';
 import {loadConfig} from 'config-vir';
 import {dirname, resolve} from 'node:path';
-import {type NmlinkConfig, nmlinkConfigShape} from './nmlink-config.js';
-import {defaultNodeModulesDirPath, defaultStoreDirPath, nmlink, unlinkPackages} from './nmlink.js';
+import {
+    type NodeModulesLinkConfig,
+    nodeModulesLinkConfigShape,
+} from './node-modules-link-config.js';
+import {
+    defaultNodeModulesDirPath,
+    defaultStoreDirPath,
+    nodeModulesLink,
+    unlinkPackages,
+} from './node-modules-link.js';
 
 enum CliCommand {
     Run = 'run',
@@ -66,13 +74,13 @@ const args = parseArgs(
 
 /** Fails to compile until every flag (besides `--config`) also has a key in the config file. */
 assert
-    .tsType<keyof NmlinkConfig>()
+    .tsType<keyof NodeModulesLinkConfig>()
     .equals<Exclude<keyof typeof args, 'command' | 'packageNames' | 'config'>>();
 
 async function readConfig(configPath: string) {
     const config = await loadConfig({
         configPath,
-        configShape: nmlinkConfigShape,
+        configShape: nodeModulesLinkConfigShape,
     });
     return {
         ...config,
@@ -89,7 +97,7 @@ try {
 
     const commands: Record<CliCommand, () => Promise<void>> = {
         async [CliCommand.Run]() {
-            const result = await nmlink({
+            const result = await nodeModulesLink({
                 nodeModulesDirPaths: [
                     nodeModulesDirPath,
                 ],

@@ -59,7 +59,7 @@ const linkFileByMethod: Record<LinkMethod, (paths: SourceDestinationPaths) => Pr
  * @category Internal
  */
 export async function detectLinkMethod(dirPath: string) {
-    const probePath = join(dirPath, `.nmlink-probe-${randomUUID()}`);
+    const probePath = join(dirPath, `.node-modules-link-probe-${randomUUID()}`);
     await writeFile(probePath, '');
     /* c8 ignore start: each volume only reaches one side */
     try {

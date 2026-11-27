@@ -5,7 +5,7 @@ import {defineShape, optionalShape} from 'object-shape-tester';
  *
  * @category Internal
  */
-export const nmlinkConfigShape = defineShape({
+export const nodeModulesLinkConfigShape = defineShape({
     nodeModulesDirPath: optionalShape(''),
     storeDirPath: optionalShape(''),
     exclude: optionalShape(['']),
@@ -19,14 +19,14 @@ export const nmlinkConfigShape = defineShape({
  * @example
  *
  * ```ts
- * // nmlink.config.ts
- * import type {NmlinkConfig} from 'node-modules-link';
+ * // node-modules-link.config.ts
+ * import type {NodeModulesLinkConfig} from 'node-modules-link';
  *
  * export default {
  *     exclude: [
  *         'lodash',
  *     ],
- * } satisfies NmlinkConfig;
+ * } satisfies NodeModulesLinkConfig;
  * ```
  */
-export type NmlinkConfig = typeof nmlinkConfigShape.runtimeType;
+export type NodeModulesLinkConfig = typeof nodeModulesLinkConfigShape.runtimeType;

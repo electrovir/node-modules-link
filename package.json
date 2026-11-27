@@ -1,6 +1,6 @@
 {
     "name": "node-modules-link",
-    "version": "0.0.0",
+    "version": "0.0.1",
     "description": "Deduplicate node_modules package folders across checkouts by cloning them from a shared store.",
     "keywords": [
         "node_modules",
@@ -11,13 +11,13 @@
         "cli",
         "vir"
     ],
-    "homepage": "https://github.com/electrovir/nmlink",
+    "homepage": "https://github.com/electrovir/node-modules-link",
     "bugs": {
-        "url": "https://github.com/electrovir/nmlink/issues"
+        "url": "https://github.com/electrovir/node-modules-link/issues"
     },
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/electrovir/nmlink.git"
+        "url": "git+https://github.com/electrovir/node-modules-link.git"
     },
     "license": "(MIT OR CC0-1.0)",
     "author": {

@@ -16,7 +16,7 @@ async function runCli(
     await mkdir(notCommittedDirPath, {
         recursive: true,
     });
-    const testDirPath = await mkdtemp(join(notCommittedDirPath, 'nmlink-cli-test-'));
+    const testDirPath = await mkdtemp(join(notCommittedDirPath, 'node-modules-link-cli-test-'));
 
     try {
         await mkdir(join(testDirPath, 'node_modules', 'package'), {
@@ -70,7 +70,7 @@ describe('cli.script.ts', () => {
         assert.strictEquals(exitCode, 0, stderr);
         assert.isIn('stored: 1 packages', stdout);
         assert.deepEquals(testDirEntries, [
-            '.nmlink-store',
+            '.node-modules-link-store',
             'node_modules',
         ]);
     });
@@ -115,10 +115,10 @@ describe('cli.script.ts', () => {
         const {exitCode, stdout, stderr, testDirEntries} = await runCli(
             [
                 '--config',
-                'nmlink.json',
+                'node-modules-link.json',
             ],
             {
-                'nmlink.json': JSON.stringify({
+                'node-modules-link.json': JSON.stringify({
                     nodeModulesDirPath: 'node_modules',
                     storeDirPath: 'config-store',
                     exclude: [
@@ -156,12 +156,12 @@ describe('cli.script.ts', () => {
         const {exitCode, stdout, stderr} = await runCli(
             [
                 '--config',
-                'nmlink.config.ts',
+                'node-modules-link.config.ts',
             ],
             {
-                'nmlink.config.ts': [
-                    `import type {NmlinkConfig} from '${join(import.meta.dirname, 'index.js')}';`,
-                    "export default {exclude: ['package']} satisfies NmlinkConfig;",
+                'node-modules-link.config.ts': [
+                    `import type {NodeModulesLinkConfig} from '${join(import.meta.dirname, 'index.js')}';`,
+                    "export default {exclude: ['package']} satisfies NodeModulesLinkConfig;",
                 ].join('\n'),
             },
         );

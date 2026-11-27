@@ -21,7 +21,7 @@ import {hashPackage, isUnchangedSince, type PackageSnapshot} from './util/packag
  *
  * @category Internal
  */
-export const defaultStoreDirPath = join(homedir(), '.nmlink-store');
+export const defaultStoreDirPath = join(homedir(), '.node-modules-link-store');
 
 /**
  * The `node_modules` directory the CLI deduplicates when none is given.
@@ -31,7 +31,7 @@ export const defaultStoreDirPath = join(homedir(), '.nmlink-store');
 export const defaultNodeModulesDirPath = 'node_modules';
 
 /**
- * What happened to each package folder during {@link nmlink}.
+ * What happened to each package folder during {@link nodeModulesLink}.
  *
  * @category Internal
  */
@@ -50,11 +50,11 @@ export enum PackageOutcome {
 }
 
 /**
- * Params for {@link nmlink}.
+ * Params for {@link nodeModulesLink}.
  *
  * @category Internal
  */
-export type NmlinkParams = {
+export type NodeModulesLinkParams = {
     /** `node_modules` directories whose package folders are deduplicated. */
     nodeModulesDirPaths: ReadonlyArray<string>;
 } & PartialWithUndefined<{
@@ -71,13 +71,13 @@ export type NmlinkParams = {
 }>;
 
 /**
- * Package folder counts per {@link PackageOutcome}, from {@link nmlink}.
+ * Package folder counts per {@link PackageOutcome}, from {@link nodeModulesLink}.
  *
  * @category Internal
  */
-export type NmlinkResult = Record<PackageOutcome, number>;
+export type NodeModulesLinkResult = Record<PackageOutcome, number>;
 
-const stateFileName = '.nmlink.json';
+const stateFileName = '.node-modules-link.json';
 /**
  * Each `node_modules` directory remembers which folder and store entry each package had after the
  * last run, so a rerun skips folders it already handled.
@@ -120,12 +120,12 @@ const skippedResult = {
  *
  * @category Main
  */
-export async function nmlink({
+export async function nodeModulesLink({
     nodeModulesDirPaths,
     storeDirPath = defaultStoreDirPath,
     linkMethod,
     excludedPackageNames = [],
-}: Readonly<NmlinkParams>) {
+}: Readonly<NodeModulesLinkParams>) {
     const absoluteStoreDirPath = resolve(storeDirPath);
     await mkdir(absoluteStoreDirPath, {
         recursive: true,
@@ -240,7 +240,7 @@ export async function nmlink({
             [PackageOutcome.Cloned]: 0,
             [PackageOutcome.Unchanged]: 0,
             [PackageOutcome.Skipped]: 0,
-        } satisfies NmlinkResult,
+        } satisfies NodeModulesLinkResult,
     );
 }
 
@@ -359,7 +359,7 @@ async function storePackage({
     hashedFolder: Readonly<Omit<PackageState, 'hash'>>;
     linkMethod: LinkMethod;
 }>) {
-    const tempStorePath = join(storeDirPath, `.nmlink-${randomUUID()}.tmp`);
+    const tempStorePath = join(storeDirPath, `.node-modules-link-${randomUUID()}.tmp`);
     try {
         await cloneFolder({
             sourcePath: packageDirPath,
@@ -542,9 +542,10 @@ async function replaceFolder<const Result>({
 }
 
 /**
- * Replaces each package folder with its own copy of its files, undoing {@link nmlink} so the folder
- * can be edited in place (like by `patch-package`) without changing the store or other checkouts.
- * The next {@link nmlink} run links it again unless it's excluded with `excludedPackageNames`.
+ * Replaces each package folder with its own copy of its files, undoing {@link nodeModulesLink} so
+ * the folder can be edited in place (like by `patch-package`) without changing the store or other
+ * checkouts. The next {@link nodeModulesLink} run links it again unless it's excluded with
+ * `excludedPackageNames`.
  *
  * @category Main
  */
@@ -581,7 +582,7 @@ export async function unlinkPackages({
  * package.
  */
 function createTempSiblingPath({path, suffix}: Readonly<{path: string; suffix: string}>) {
-    return join(dirname(path), `.${basename(path)}.nmlink-${randomUUID()}.${suffix}`);
+    return join(dirname(path), `.${basename(path)}.node-modules-link-${randomUUID()}.${suffix}`);
 }
 
 async function cloneFolder({
