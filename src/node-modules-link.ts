@@ -1,15 +1,18 @@
 // cspell:words apfs
 import {
     awaitedBlockingMap,
+    awaitedFilter,
     log,
     type PartialWithUndefined,
     typedObjectFromEntries,
 } from '@augment-vir/common';
+import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {cp, lstat, mkdir, readdir, rename, rm, writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {basename, dirname, join, relative, resolve} from 'node:path';
-import {defineShape, readJsonWithShape, recordShape} from 'object-shape-tester';
+import {promisify} from 'node:util';
+import {defineShape, parseJsonWithShape, readJsonWithShape, recordShape} from 'object-shape-tester';
 import {catchMissingPath, hasErrorCode} from './util/error-code.js';
 import {detectLinkMethod, linkFolder, type LinkMethod} from './util/link-folder.js';
 import {mapInBatches} from './util/map-in-batches.js';
@@ -22,13 +25,6 @@ import {hashPackage, isUnchangedSince, type PackageSnapshot} from './util/packag
  * @category Internal
  */
 export const defaultStoreDirPath = join(homedir(), '.node-modules-link-store');
-
-/**
- * The `node_modules` directory the CLI deduplicates when none is given.
- *
- * @category Internal
- */
-export const defaultNodeModulesDirPath = 'node_modules';
 
 /**
  * What happened to each package folder during {@link nodeModulesLink}.
@@ -55,8 +51,12 @@ export enum PackageOutcome {
  * @category Internal
  */
 export type NodeModulesLinkParams = {
-    /** `node_modules` directories whose package folders are deduplicated. */
-    nodeModulesDirPaths: ReadonlyArray<string>;
+    /**
+     * The directory with the root `package.json`. Its `node_modules` directory and those of all its
+     * workspaces are deduplicated. Workspaces are found by running the installed `npm` (`npm query
+     * .workspace`), so `npm` must be on `PATH` and the project must already be installed.
+     */
+    rootDirPath: string;
 } & PartialWithUndefined<{
     /** @default defaultStoreDirPath */
     storeDirPath: string;
@@ -98,6 +98,13 @@ const stateShape = defineShape(
         partial: true,
     }),
 );
+const execFileAsync = promisify(execFile);
+/** The parts of `npm query .workspace --json` output that are used. */
+const workspacesShape = defineShape([
+    {
+        path: '',
+    },
+]);
 /** How many package folders are processed at once. */
 const packageBatchSize = 8;
 const skippedResult = {
@@ -106,7 +113,7 @@ const skippedResult = {
 };
 
 /**
- * Deduplicates the package folders in the given `node_modules` directories against a shared
+ * Deduplicates the package folders in a project's `node_modules` directories against a shared
  * content-addressed store, like pnpm's store but applied to a tree installed by npm. Each package
  * folder (like `node_modules/lodash` or `node_modules/@types/node`, including its own nested
  * `node_modules`) is replaced with a copy-on-write clone of the store's copy of the same content.
@@ -121,7 +128,7 @@ const skippedResult = {
  * @category Main
  */
 export async function nodeModulesLink({
-    nodeModulesDirPaths,
+    rootDirPath,
     storeDirPath = defaultStoreDirPath,
     linkMethod,
     excludedPackageNames = [],
@@ -131,19 +138,17 @@ export async function nodeModulesLink({
         recursive: true,
     });
     const resolvedLinkMethod = linkMethod ?? (await detectLinkMethod(absoluteStoreDirPath));
-    /** Rejects missing directories before touching any package folder. */
-    await Promise.all(nodeModulesDirPaths.map(async (dirPath) => await readdir(dirPath)));
+    const nodeModulesDirPaths = await findNodeModulesDirPaths(rootDirPath);
 
     const packageResults = (
-        await awaitedBlockingMap(nodeModulesDirPaths, async (dirPath) => {
-            const absoluteDirPath = resolve(dirPath);
+        await awaitedBlockingMap(nodeModulesDirPaths, async (nodeModulesDirPath) => {
             const [
                 previousStates,
                 packageDirPaths,
             ] = await Promise.all([
-                readState(absoluteDirPath),
+                readState(nodeModulesDirPath),
                 /** The directory was removed (like by deleting its checkout) mid-run. */
-                catchMissingPath(async () => await listPackageDirPaths(absoluteDirPath)),
+                catchMissingPath(async () => await listPackageDirPaths(nodeModulesDirPath)),
             ]);
             /* c8 ignore start: only reachable when another process deletes the directory mid-run */
             if (!packageDirPaths) {
@@ -152,7 +157,7 @@ export async function nodeModulesLink({
             /* c8 ignore stop */
 
             const excludedPackageDirPaths = excludedPackageNames.map((packageName) => {
-                return join(absoluteDirPath, packageName);
+                return join(nodeModulesDirPath, packageName);
             });
 
             const dirResults = await mapInBatches(
@@ -161,7 +166,7 @@ export async function nodeModulesLink({
                 }),
                 packageBatchSize,
                 async (packageDirPath) => {
-                    const relativePath = relative(absoluteDirPath, packageDirPath);
+                    const relativePath = relative(nodeModulesDirPath, packageDirPath);
                     try {
                         return {
                             relativePath,
@@ -203,7 +208,7 @@ export async function nodeModulesLink({
             /** The directory was removed (like by deleting its checkout) mid-run. */
             await catchMissingPath(async () => {
                 await writeFile(
-                    join(absoluteDirPath, stateFileName),
+                    join(nodeModulesDirPath, stateFileName),
                     JSON.stringify(
                         typedObjectFromEntries(
                             dirResults.flatMap(({relativePath, state}) => {
@@ -242,6 +247,61 @@ export async function nodeModulesLink({
             [PackageOutcome.Skipped]: 0,
         } satisfies NodeModulesLinkResult,
     );
+}
+
+/**
+ * The root's `node_modules` directory followed by every workspace's own `node_modules` directory.
+ * Rejects when the root has no `node_modules` directory.
+ */
+async function findNodeModulesDirPaths(rootDirPath: string) {
+    const absoluteRootDirPath = resolve(rootDirPath);
+    const rootNodeModulesDirPath = join(absoluteRootDirPath, 'node_modules');
+    if (!(await pathExists(rootNodeModulesDirPath))) {
+        throw new Error(
+            `No node_modules directory in '${absoluteRootDirPath}'. Install its dependencies first.`,
+        );
+    }
+
+    const workspaces = await listNpmWorkspaces(absoluteRootDirPath);
+    /** Npm hoists every dependency it can, so most workspaces have no `node_modules` of their own. */
+    const workspaceNodeModulesDirPaths = await awaitedFilter(
+        workspaces.map((workspace) => join(workspace.path, 'node_modules')),
+        pathExists,
+    );
+
+    return [
+        rootNodeModulesDirPath,
+        ...workspaceNodeModulesDirPaths,
+    ];
+}
+
+/**
+ * Asks the installed npm, so every workspace pattern npm supports is matched the same way. Npm
+ * finds workspaces through their links in the installed tree, so it finds none until after an
+ * install.
+ */
+async function listNpmWorkspaces(rootDirPath: string) {
+    try {
+        const {stdout} = await execFileAsync(
+            'npm',
+            [
+                'query',
+                '.workspace',
+                '--json',
+            ],
+            {
+                cwd: rootDirPath,
+                /** Windows can only run `npm.cmd` through a shell. */
+                shell: true,
+                maxBuffer: Infinity,
+            },
+        );
+        return parseJsonWithShape(stdout, workspacesShape);
+    } catch (error) {
+        throw new Error(`Failed to list the npm workspaces in '${rootDirPath}'.`, {
+            cause: error,
+        });
+    }
 }
 
 async function readState(dirPath: string) {
@@ -544,25 +604,46 @@ async function replaceFolder<const Result>({
 /**
  * Replaces each package folder with its own copy of its files, undoing {@link nodeModulesLink} so
  * the folder can be edited in place (like by `patch-package`) without changing the store or other
- * checkouts. The next {@link nodeModulesLink} run links it again unless it's excluded with
- * `excludedPackageNames`.
+ * checkouts. Each package is unlinked in every `node_modules` directory (the root's and each
+ * workspace's) that has it, and rejects if none do. The next {@link nodeModulesLink} run links it
+ * again unless it's excluded with `excludedPackageNames`.
  *
  * @category Main
  */
 export async function unlinkPackages({
-    nodeModulesDirPath,
+    rootDirPath,
     packageNames,
 }: Readonly<{
-    nodeModulesDirPath: string;
+    /** The same directory passed to {@link nodeModulesLink}. */
+    rootDirPath: string;
     /**
-     * Package names (like `lodash` or `@types/node`), or paths within the `node_modules` directory
+     * Package names (like `lodash` or `@types/node`), or paths within a `node_modules` directory
      * for nested packages (like `eslint/node_modules/ajv`).
      */
     packageNames: ReadonlyArray<string>;
 }>) {
+    const nodeModulesDirPaths = await findNodeModulesDirPaths(rootDirPath);
+    const packageDirPaths = (
+        await Promise.all(
+            packageNames.map(async (packageName) => {
+                const existingDirPaths = await awaitedFilter(
+                    nodeModulesDirPaths.map((nodeModulesDirPath) => {
+                        return join(nodeModulesDirPath, packageName);
+                    }),
+                    pathExists,
+                );
+                if (!existingDirPaths.length) {
+                    throw new Error(
+                        `Package '${packageName}' is not in any node_modules directory under '${rootDirPath}'.`,
+                    );
+                }
+                return existingDirPaths;
+            }),
+        )
+    ).flat();
+
     await Promise.all(
-        packageNames.map(async (packageName) => {
-            const packageDirPath = join(resolve(nodeModulesDirPath), packageName);
+        packageDirPaths.map(async (packageDirPath) => {
             await replaceFolder({
                 folderPath: packageDirPath,
                 async writeReplacement(tempPath) {

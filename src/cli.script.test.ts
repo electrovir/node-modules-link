@@ -3,7 +3,7 @@ import {getObjectTypedEntries} from '@augment-vir/common';
 import {runShellCommand} from '@augment-vir/node';
 import {describe, it} from '@augment-vir/test';
 import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {notCommittedDirPath} from './file-paths.mock.js';
 
 const scriptFilePath = join(import.meta.dirname, 'cli.script.ts');
@@ -29,6 +29,9 @@ async function runCli(
                     relativePath,
                     contents,
                 ]) => {
+                    await mkdir(dirname(join(testDirPath, relativePath)), {
+                        recursive: true,
+                    });
                     await writeFile(join(testDirPath, relativePath), contents);
                 },
             ),
@@ -64,7 +67,7 @@ async function runCli(
 }
 
 describe('cli.script.ts', () => {
-    it('defaults to ./node_modules', async () => {
+    it('defaults to the current directory', async () => {
         const {exitCode, stdout, stderr, testDirEntries} = await runCli([]);
 
         assert.strictEquals(exitCode, 0, stderr);
@@ -77,9 +80,9 @@ describe('cli.script.ts', () => {
 
     it('accepts an explicit directory and store', async () => {
         const {exitCode, stdout, stderr, testDirEntries} = await runCli([
-            '--node-modules-dir-path',
-            'node_modules',
-            '--store-dir-path',
+            '--root',
+            '.',
+            '--store',
             'store',
         ]);
 
@@ -93,12 +96,12 @@ describe('cli.script.ts', () => {
 
     it('fails on a missing directory', async () => {
         const {exitCode, stderr} = await runCli([
-            '--node-modules-dir-path',
+            '--root',
             'does-not-exist',
         ]);
 
         assert.strictEquals(exitCode, 1);
-        assert.isIn('ENOENT', stderr);
+        assert.isIn('Install its dependencies first.', stderr);
     });
 
     it('excludes packages', async () => {
@@ -119,8 +122,8 @@ describe('cli.script.ts', () => {
             ],
             {
                 'node-modules-link.json': JSON.stringify({
-                    nodeModulesDirPath: 'node_modules',
-                    storeDirPath: 'config-store',
+                    root: '.',
+                    store: 'config-store',
                     exclude: [
                         'package',
                     ],
@@ -131,6 +134,54 @@ describe('cli.script.ts', () => {
         assert.strictEquals(exitCode, 0, stderr);
         assert.isIn('stored: 0 packages', stdout);
         assert.isIn('config-store', testDirEntries);
+    });
+
+    it('resolves a config root from the config file directory', async () => {
+        const {exitCode, stdout, stderr} = await runCli(
+            [
+                '--config',
+                join('config', 'node-modules-link.json'),
+            ],
+            {
+                [join('config', 'node-modules-link.json')]: JSON.stringify({
+                    root: '..',
+                }),
+            },
+        );
+
+        assert.strictEquals(exitCode, 0, stderr);
+        assert.isIn('stored: 1 packages', stdout);
+    });
+
+    it('prefers --root over the config root', async () => {
+        const {exitCode, stdout, stderr} = await runCli(
+            [
+                '--config',
+                'node-modules-link.json',
+                '--root',
+                '.',
+            ],
+            {
+                'node-modules-link.json': JSON.stringify({
+                    root: 'does-not-exist',
+                }),
+            },
+        );
+
+        assert.strictEquals(exitCode, 0, stderr);
+        assert.isIn('stored: 1 packages', stdout);
+    });
+
+    it('passes --root to unlink', async () => {
+        const {exitCode, stderr} = await runCli([
+            'unlink',
+            'package',
+            '--root',
+            'does-not-exist',
+        ]);
+
+        assert.strictEquals(exitCode, 1);
+        assert.isIn('does-not-exist', stderr);
     });
 
     it('unlinks packages', async () => {

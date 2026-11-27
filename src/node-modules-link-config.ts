@@ -6,8 +6,8 @@ import {defineShape, optionalShape} from 'object-shape-tester';
  * @category Internal
  */
 export const nodeModulesLinkConfigShape = defineShape({
-    nodeModulesDirPath: optionalShape(''),
-    storeDirPath: optionalShape(''),
+    root: optionalShape(''),
+    store: optionalShape(''),
     exclude: optionalShape(['']),
 });
 

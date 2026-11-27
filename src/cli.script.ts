@@ -9,12 +9,7 @@ import {
     type NodeModulesLinkConfig,
     nodeModulesLinkConfigShape,
 } from './node-modules-link-config.js';
-import {
-    defaultNodeModulesDirPath,
-    defaultStoreDirPath,
-    nodeModulesLink,
-    unlinkPackages,
-} from './node-modules-link.js';
+import {defaultStoreDirPath, nodeModulesLink, unlinkPackages} from './node-modules-link.js';
 
 enum CliCommand {
     Run = 'run',
@@ -35,13 +30,14 @@ const args = parseArgs(
                 rest: true,
             },
         },
-        nodeModulesDirPath: {
-            description: `The node_modules directory whose package folders are deduplicated. Defaults to ./${defaultNodeModulesDirPath}.`,
+        root: {
+            description:
+                'The directory with the root package.json. Its node_modules directory and those of all its workspaces are deduplicated. Defaults to the current directory.',
             flag: {
                 valueRequirement: FlagRequirement.Required,
             },
         },
-        storeDirPath: {
+        store: {
             description: `The shared store. Must be on the same volume as the deduplicated directories. Defaults to ${defaultStoreDirPath}.`,
             flag: {
                 valueRequirement: FlagRequirement.Required,
@@ -84,24 +80,20 @@ async function readConfig(configPath: string) {
     });
     return {
         ...config,
-        nodeModulesDirPath:
-            config.nodeModulesDirPath && resolve(dirname(configPath), config.nodeModulesDirPath),
-        storeDirPath: config.storeDirPath && resolve(dirname(configPath), config.storeDirPath),
+        root: config.root && resolve(dirname(configPath), config.root),
+        store: config.store && resolve(dirname(configPath), config.store),
     };
 }
 
 try {
     const config = args.config ? await readConfig(args.config) : undefined;
-    const nodeModulesDirPath =
-        args.nodeModulesDirPath || config?.nodeModulesDirPath || defaultNodeModulesDirPath;
+    const rootDirPath = args.root || config?.root || '.';
 
     const commands: Record<CliCommand, () => Promise<void>> = {
         async [CliCommand.Run]() {
             const result = await nodeModulesLink({
-                nodeModulesDirPaths: [
-                    nodeModulesDirPath,
-                ],
-                storeDirPath: args.storeDirPath || config?.storeDirPath || undefined,
+                rootDirPath,
+                storeDirPath: args.store || config?.store || undefined,
                 excludedPackageNames: [
                     ...(config?.exclude ?? []),
                     ...args.exclude,
@@ -125,7 +117,7 @@ try {
                 throw new Error(`'${CliCommand.Unlink}' needs at least one package name.`);
             }
             await unlinkPackages({
-                nodeModulesDirPath,
+                rootDirPath,
                 packageNames: args.packageNames,
             });
             log.success(`Unlinked ${args.packageNames.join(', ')}.`);

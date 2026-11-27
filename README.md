@@ -18,10 +18,12 @@ npm i -D node-modules-link
 npx nmlink
 ```
 
-Pass a different `node_modules` directory and store, and leave packages alone, with:
+This deduplicates the current directory's `node_modules` and each installed workspace's own `node_modules`. Workspaces are found by running the installed `npm` (`npm query .workspace`), so they match exactly what npm itself treats as a workspace.
+
+Pass a different project root and store, and leave packages alone, with:
 
 ```sh
-npx nmlink --node-modules-dir-path path/to/node_modules --store-dir-path path/to/store --exclude lodash --exclude @types/node
+npx nmlink --root path/to/project --store path/to/store --exclude lodash --exclude @types/node
 ```
 
 Or put those options in a config file (JSON, YAML, TOML, JS, or TS) and pass it with `--config`. Relative paths in it resolve from the config file's directory. Flags on the command line win, and excludes from both are combined.
@@ -33,8 +35,8 @@ npx nmlink --config node-modules-link.json
 ```json
 {
     "exclude": ["lodash"],
-    "nodeModulesDirPath": "node_modules",
-    "storeDirPath": "../node-modules-link-store"
+    "root": ".",
+    "store": "../node-modules-link-store"
 }
 ```
 
@@ -45,7 +47,7 @@ For a typed TypeScript config, use the exported `NodeModulesLinkConfig` type:
 import type {NodeModulesLinkConfig} from 'node-modules-link';
 
 export default {
-    storeDirPath: '../node-modules-link-store',
+    store: '../node-modules-link-store',
     exclude: [
         'lodash',
     ],
@@ -54,7 +56,7 @@ export default {
 
 ### Patching packages
 
-To edit a package in place (like with `patch-package`), first give it its own copy of every file again, then exclude it so the next run doesn't link it again:
+To edit a package in place (like with `patch-package`), first give it its own copy of every file again (in every `node_modules` directory that has it), then exclude it so the next run doesn't link it again:
 
 ```sh
 npx nmlink unlink lodash @types/node
@@ -66,16 +68,14 @@ npx nmlink unlink lodash @types/node
 import {nodeModulesLink, unlinkPackages} from 'node-modules-link';
 
 await nodeModulesLink({
-    nodeModulesDirPaths: [
-        'node_modules',
-    ],
+    rootDirPath: '.',
     excludedPackageNames: [
         'lodash',
     ],
 });
 
 await unlinkPackages({
-    nodeModulesDirPath: 'node_modules',
+    rootDirPath: '.',
     packageNames: [
         'lodash',
     ],

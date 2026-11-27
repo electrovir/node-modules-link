@@ -27,6 +27,8 @@ const sharedPackages = {
 
 async function withTestDirs(
     callback: (paths: {
+        rootDirPath: string;
+        /** The root's `node_modules` directory, then its workspace's. */
         nodeModulesDirPaths: [
             string,
             string,
@@ -38,15 +40,35 @@ async function withTestDirs(
         recursive: true,
     });
     const testDirPath = await mkdtemp(join(notCommittedDirPath, 'node-modules-link-test-'));
+    const rootDirPath = join(testDirPath, 'root');
     const nodeModulesDirPaths: [
         string,
         string,
     ] = [
-        join(testDirPath, 'first', 'node_modules'),
-        join(testDirPath, 'second', 'node_modules'),
+        join(rootDirPath, 'node_modules'),
+        join(rootDirPath, 'packages', 'second', 'node_modules'),
     ];
 
     try {
+        await mkdir(join(rootDirPath, 'packages', 'without-node-modules'), {
+            recursive: true,
+        });
+        await Promise.all([
+            writeFile(
+                join(rootDirPath, 'package.json'),
+                JSON.stringify({
+                    workspaces: [
+                        'packages/*',
+                    ],
+                }),
+            ),
+            writeFile(
+                join(rootDirPath, 'packages', 'without-node-modules', 'package.json'),
+                JSON.stringify({
+                    name: 'without-node-modules',
+                }),
+            ),
+        ]);
         await Promise.all(
             nodeModulesDirPaths.map(async (dirPath) => {
                 await Promise.all(
@@ -73,8 +95,27 @@ async function withTestDirs(
                 await mkdir(join(dirPath, '.bin'));
             }),
         );
+        await writeFile(
+            join(rootDirPath, 'packages', 'second', 'package.json'),
+            JSON.stringify({
+                name: 'second',
+            }),
+        );
+        /** The links an npm install makes, which is how npm finds installed workspaces. */
+        await Promise.all(
+            [
+                'second',
+                'without-node-modules',
+            ].map(async (workspaceName) => {
+                await symlink(
+                    join('..', 'packages', workspaceName),
+                    join(rootDirPath, 'node_modules', workspaceName),
+                );
+            }),
+        );
 
         await callback({
+            rootDirPath,
             nodeModulesDirPaths,
             storeDirPath: join(testDirPath, 'store'),
         });
@@ -91,7 +132,7 @@ const itWithPermissions = process.platform === 'win32' ? it.skip : it;
 
 describe(nodeModulesLink.name, () => {
     it('stores the first copy of each package folder and clones the rest', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             const [
                 firstDirPath,
                 secondDirPath,
@@ -102,7 +143,7 @@ describe(nodeModulesLink.name, () => {
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -140,13 +181,13 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('falls back to hardlinks', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             const [
                 firstDirPath,
                 secondDirPath,
             ] = nodeModulesDirPaths;
             const runParams = {
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
                 linkMethod: LinkMethod.Hardlink,
             };
@@ -175,10 +216,10 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('leaves excluded packages alone', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                     excludedPackageNames: [
                         'shared',
@@ -196,13 +237,13 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('unlinks packages back to their own files', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             const [
                 firstDirPath,
                 secondDirPath,
             ] = nodeModulesDirPaths;
             await nodeModulesLink({
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
                 linkMethod: LinkMethod.Hardlink,
             });
@@ -212,8 +253,9 @@ describe(nodeModulesLink.name, () => {
                 join('@scope', 'shared', 'index.js'),
                 join('with-nested', 'node_modules', 'inner', 'index.js'),
             ];
+            const linkedInode = (await lstat(join(firstDirPath, 'shared', 'index.js'))).ino;
             await unlinkPackages({
-                nodeModulesDirPath: secondDirPath,
+                rootDirPath,
                 packageNames: [
                     'shared',
                     '@scope/shared',
@@ -252,11 +294,32 @@ describe(nodeModulesLink.name, () => {
                     ],
                 ],
             );
+            /** The root's copy was unlinked too, not only the workspace's. */
+            assert.notStrictEquals(
+                (await lstat(join(firstDirPath, 'shared', 'index.js'))).ino,
+                linkedInode,
+            );
+        });
+    });
+
+    it('rejects unlinking a package that is not installed', async () => {
+        await withTestDirs(async ({rootDirPath}) => {
+            await assert.throws(
+                unlinkPackages({
+                    rootDirPath,
+                    packageNames: [
+                        'not-installed',
+                    ],
+                }),
+                {
+                    matchMessage: 'not-installed',
+                },
+            );
         });
     });
 
     it('keeps package folders separate when anything in them differs', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             const [
                 firstDirPath,
                 secondDirPath,
@@ -282,7 +345,7 @@ describe(nodeModulesLink.name, () => {
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -326,7 +389,7 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('stores one copy of identical package folders within one directory', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await Promise.all(
                 [
                     'copy-a',
@@ -336,12 +399,13 @@ describe(nodeModulesLink.name, () => {
                     await writeFile(join(nodeModulesDirPaths[0], packageName, 'index.js'), 'copy');
                 }),
             );
+            await rm(nodeModulesDirPaths[1], {
+                recursive: true,
+            });
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths: [
-                        nodeModulesDirPaths[0],
-                    ],
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -360,9 +424,9 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('skips package folders an earlier run already handled', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await nodeModulesLink({
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
             });
             await rm(join(nodeModulesDirPaths[1], 'shared'), {
@@ -377,7 +441,7 @@ describe(nodeModulesLink.name, () => {
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -391,9 +455,9 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('rereads a package folder that reuses an earlier folder inode', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await nodeModulesLink({
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
             });
             const stateFilePath = join(nodeModulesDirPaths[0], '.node-modules-link.json');
@@ -404,7 +468,7 @@ describe(nodeModulesLink.name, () => {
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -418,9 +482,9 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('names each store entry after its contents', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await nodeModulesLink({
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
             });
             const storeEntryNames = await readdir(storeDirPath);
@@ -437,9 +501,9 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('rebuilds a deleted store on the next run', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await nodeModulesLink({
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
             });
             await rm(storeDirPath, {
@@ -448,7 +512,7 @@ describe(nodeModulesLink.name, () => {
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -463,9 +527,9 @@ describe(nodeModulesLink.name, () => {
     });
 
     it('rereads every package folder when the state file is unusable', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await nodeModulesLink({
-                nodeModulesDirPaths,
+                rootDirPath,
                 storeDirPath,
             });
             await writeFile(join(nodeModulesDirPaths[0], '.node-modules-link.json'), '{');
@@ -473,7 +537,7 @@ describe(nodeModulesLink.name, () => {
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -487,14 +551,14 @@ describe(nodeModulesLink.name, () => {
     });
 
     itWithPermissions('explains a store that clones cannot be written to', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await mkdir(storeDirPath, {
                 mode: 0o555,
             });
             try {
                 await assert.throws(
                     nodeModulesLink({
-                        nodeModulesDirPaths,
+                        rootDirPath,
                         storeDirPath,
                         linkMethod: LinkMethod.Hardlink,
                     }),
@@ -509,12 +573,12 @@ describe(nodeModulesLink.name, () => {
     });
 
     itWithPermissions('skips package folders that cannot be read', async () => {
-        await withTestDirs(async ({nodeModulesDirPaths, storeDirPath}) => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
             await chmod(join(nodeModulesDirPaths[0], 'shared', 'index.js'), 0o000);
 
             assert.deepEquals(
                 await nodeModulesLink({
-                    nodeModulesDirPaths,
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
@@ -527,17 +591,39 @@ describe(nodeModulesLink.name, () => {
         });
     });
 
-    it('rejects a missing directory', async () => {
-        await withTestDirs(async ({storeDirPath}) => {
+    it('explains a failed npm workspace lookup', async () => {
+        await withTestDirs(async ({rootDirPath, storeDirPath}) => {
+            /** Npm fails on a workspace pattern that isn't a string. */
+            await writeFile(
+                join(rootDirPath, 'package.json'),
+                JSON.stringify({
+                    workspaces: [
+                        5,
+                    ],
+                }),
+            );
+
             await assert.throws(
                 nodeModulesLink({
-                    nodeModulesDirPaths: [
-                        join(storeDirPath, 'does-not-exist'),
-                    ],
+                    rootDirPath,
                     storeDirPath,
                 }),
                 {
-                    matchMessage: 'ENOENT',
+                    matchMessage: 'Failed to list the npm workspaces',
+                },
+            );
+        });
+    });
+
+    it('rejects a root without node_modules', async () => {
+        await withTestDirs(async ({storeDirPath}) => {
+            await assert.throws(
+                nodeModulesLink({
+                    rootDirPath: join(storeDirPath, 'does-not-exist'),
+                    storeDirPath,
+                }),
+                {
+                    matchMessage: 'Install its dependencies first.',
                 },
             );
         });
