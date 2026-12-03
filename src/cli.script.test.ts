@@ -5,6 +5,7 @@ import {describe, it} from '@augment-vir/test';
 import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {notCommittedDirPath} from './file-paths.mock.js';
+import {hashPackage} from './util/package-snapshot.js';
 
 const scriptFilePath = join(import.meta.dirname, 'cli.script.ts');
 
@@ -12,6 +13,8 @@ async function runCli(
     args: ReadonlyArray<string>,
     /** Extra files to write into the test directory first, keyed by relative path. */
     files: Readonly<Record<string, string>> = {},
+    /** Args for an earlier CLI run in the same test directory, whose output is ignored. */
+    setupArgs?: ReadonlyArray<string> | undefined,
 ) {
     await mkdir(notCommittedDirPath, {
         recursive: true,
@@ -37,22 +40,29 @@ async function runCli(
             ),
         );
 
-        const output = await runShellCommand(
-            [
-                'npx tsx',
-                scriptFilePath,
-                ...args,
-            ].join(' '),
-            {
-                cwd: testDirPath,
-                /** Keeps the default store inside the test directory. */
-                env: {
-                    ...process.env,
-                    HOME: testDirPath,
-                    USERPROFILE: testDirPath,
+        async function runScript(scriptArgs: ReadonlyArray<string>) {
+            return await runShellCommand(
+                [
+                    'npx tsx',
+                    scriptFilePath,
+                    ...scriptArgs,
+                ].join(' '),
+                {
+                    cwd: testDirPath,
+                    /** Keeps the default store inside the test directory. */
+                    env: {
+                        ...process.env,
+                        HOME: testDirPath,
+                        USERPROFILE: testDirPath,
+                    },
                 },
-            },
-        );
+            );
+        }
+
+        if (setupArgs) {
+            await runScript(setupArgs);
+        }
+        const output = await runScript(args);
 
         return {
             ...output,
@@ -73,7 +83,32 @@ describe('cli.script.ts', () => {
         assert.strictEquals(exitCode, 0, stderr);
         assert.isIn('stored: 1 packages', stdout);
         assert.deepEquals(testDirEntries, [
-            '.node-modules-link-store',
+            '.nmlink-store',
+            'node_modules',
+        ]);
+    });
+
+    it('moves the store from its earlier default location', async () => {
+        await mkdir(notCommittedDirPath, {
+            recursive: true,
+        });
+        const packageDirPath = await mkdtemp(join(notCommittedDirPath, 'node-modules-link-hash-'));
+        await writeFile(join(packageDirPath, 'index.js'), 'export {};');
+        const {hash} = await hashPackage(packageDirPath);
+        await rm(packageDirPath, {
+            force: true,
+            recursive: true,
+        });
+
+        const {exitCode, stdout, stderr, testDirEntries} = await runCli([], {
+            [`.node-modules-link-store/${hash}/index.js`]: 'export {};',
+            '.node-modules-link-store/lockfile-snapshots/unused.json': '[]',
+        });
+
+        assert.strictEquals(exitCode, 0, stderr);
+        assert.isIn('cloned: 1 packages', stdout);
+        assert.deepEquals(testDirEntries, [
+            '.nmlink-store',
             'node_modules',
         ]);
     });
@@ -201,6 +236,43 @@ describe('cli.script.ts', () => {
 
         assert.strictEquals(exitCode, 1);
         assert.isIn('needs at least one package name', stderr);
+    });
+
+    it('fails to populate without a recorded snapshot', async () => {
+        const {exitCode, stderr} = await runCli(
+            [
+                'populate',
+                '--store',
+                'store',
+            ],
+            {
+                'package-lock.json': '{}',
+            },
+        );
+
+        assert.strictEquals(exitCode, 1);
+        assert.isIn('no complete node_modules snapshot', stderr);
+    });
+
+    it('populates from a recorded snapshot', async () => {
+        const {exitCode, stdout, stderr} = await runCli(
+            [
+                'populate',
+                '--store',
+                'store',
+            ],
+            {
+                'package-lock.json': '{"packages": {}}',
+                'node_modules/.package-lock.json': '{"packages": {}}',
+            },
+            [
+                '--store',
+                'store',
+            ],
+        );
+
+        assert.strictEquals(exitCode, 0, stderr);
+        assert.isIn('Populated 1 node_modules directories.', stdout);
     });
 
     it('reads a TypeScript config file', async () => {

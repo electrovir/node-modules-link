@@ -1,8 +1,14 @@
 import {assert} from '@augment-vir/assert';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {
+    awaitedForEach,
+    getObjectTypedEntries,
+    type PartialWithUndefined,
+    removeDuplicates,
+} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     chmod,
+    cp,
     lstat,
     mkdir,
     mkdtemp,
@@ -13,10 +19,15 @@ import {
     symlink,
     writeFile,
 } from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {notCommittedDirPath} from './file-paths.mock.js';
-import {nodeModulesLink, PackageOutcome, unlinkPackages} from './node-modules-link.js';
-import {LinkMethod} from './util/link-folder.js';
+import {
+    nodeModulesLink,
+    PackageOutcome,
+    populateNodeModules,
+    unlinkPackages,
+} from './node-modules-link.js';
+import {detectLinkMethod, LinkMethod} from './util/link-folder.js';
 import {hashPackage} from './util/package-snapshot.js';
 
 const sharedPackages = {
@@ -127,6 +138,60 @@ async function withTestDirs(
     }
 }
 
+const lockfilePackages = {
+    '': {},
+    'node_modules/shared': {
+        version: '1.0.0',
+    },
+};
+
+/**
+ * Writes a `package-lock.json` and npm's record of what it installed
+ * (`node_modules/.package-lock.json`), which match unless `installedPackages` is given.
+ */
+async function writeLockAndInstallRecord({
+    rootDirPath,
+    lockfileVersion = 3,
+    installedPackages = {
+        'node_modules/shared': lockfilePackages['node_modules/shared'],
+    },
+}: Readonly<{
+    rootDirPath: string;
+    lockfileVersion?: number | undefined;
+    installedPackages?: Readonly<Record<string, unknown>> | undefined;
+}>) {
+    await Promise.all([
+        writeFile(
+            join(rootDirPath, 'package-lock.json'),
+            JSON.stringify({
+                lockfileVersion,
+                packages: {
+                    ...lockfilePackages,
+                    /** Npm skips optional packages for other platforms. */
+                    'node_modules/other-platform': {
+                        version: '1.0.0',
+                        optional: true,
+                    },
+                },
+            }),
+        ),
+        writeFile(
+            join(rootDirPath, 'node_modules', '.package-lock.json'),
+            JSON.stringify({
+                packages: installedPackages,
+            }),
+        ),
+    ]);
+}
+
+async function readLockfileSnapshotNames(storeDirPath: string) {
+    try {
+        return await readdir(join(storeDirPath, 'lockfile-snapshots'));
+    } catch {
+        return [];
+    }
+}
+
 /** Windows ignores the permissions these tests rely on to make reads and writes fail. */
 const itWithPermissions = process.platform === 'win32' ? it.skip : it;
 
@@ -151,6 +216,7 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 3,
                     [PackageOutcome.Unchanged]: 0,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
             assert.deepEquals(
@@ -197,12 +263,14 @@ describe(nodeModulesLink.name, () => {
                 [PackageOutcome.Cloned]: 3,
                 [PackageOutcome.Unchanged]: 0,
                 [PackageOutcome.Skipped]: 0,
+                [PackageOutcome.Excluded]: 0,
             });
             assert.deepEquals(await nodeModulesLink(runParams), {
                 [PackageOutcome.Stored]: 0,
                 [PackageOutcome.Cloned]: 0,
                 [PackageOutcome.Unchanged]: 6,
                 [PackageOutcome.Skipped]: 0,
+                [PackageOutcome.Excluded]: 0,
             });
             assert.strictEquals(
                 (await lstat(join(secondDirPath, 'shared', 'index.js'))).ino,
@@ -231,7 +299,51 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 1,
                     [PackageOutcome.Unchanged]: 0,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 4,
                 },
+            );
+        });
+    });
+
+    it('records packages excluded after an earlier run as excluded', async () => {
+        await withTestDirs(async ({rootDirPath, storeDirPath}) => {
+            await writeLockAndInstallRecord({
+                rootDirPath,
+            });
+            await nodeModulesLink({
+                rootDirPath,
+                storeDirPath,
+            });
+
+            assert.deepEquals(
+                await nodeModulesLink({
+                    rootDirPath,
+                    storeDirPath,
+                    excludedPackageNames: [
+                        'shared',
+                    ],
+                }),
+                {
+                    [PackageOutcome.Stored]: 0,
+                    [PackageOutcome.Cloned]: 0,
+                    [PackageOutcome.Unchanged]: 4,
+                    [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 2,
+                },
+            );
+            const [snapshotName] = await readLockfileSnapshotNames(storeDirPath);
+            assert.isDefined(snapshotName);
+            const lockfileSnapshot: ReadonlyArray<{
+                packages: Record<string, {isExcluded: boolean}>;
+            }> = JSON.parse(
+                await readFile(join(storeDirPath, 'lockfile-snapshots', snapshotName), 'utf8'),
+            );
+            assert.deepEquals(
+                lockfileSnapshot.map(({packages}) => packages.shared?.isExcluded),
+                [
+                    true,
+                    true,
+                ],
             );
         });
     });
@@ -353,6 +465,7 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 0,
                     [PackageOutcome.Unchanged]: 0,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
             assert.deepEquals(
@@ -413,9 +526,10 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 1,
                     [PackageOutcome.Unchanged]: 0,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
-            assert.isLengthExactly(await readdir(storeDirPath), 4);
+            assert.isLengthExactly(await readdir(join(storeDirPath, 'store')), 4);
             assert.strictEquals(
                 await readFile(join(nodeModulesDirPaths[0], 'copy-b', 'index.js'), 'utf8'),
                 'copy',
@@ -449,6 +563,7 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 1,
                     [PackageOutcome.Unchanged]: 5,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
         });
@@ -476,6 +591,7 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 1,
                     [PackageOutcome.Unchanged]: 5,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
         });
@@ -487,12 +603,12 @@ describe(nodeModulesLink.name, () => {
                 rootDirPath,
                 storeDirPath,
             });
-            const storeEntryNames = await readdir(storeDirPath);
+            const storeEntryNames = await readdir(join(storeDirPath, 'store'));
 
             assert.deepEquals(
                 await Promise.all(
                     storeEntryNames.map(async (entryName) => {
-                        return (await hashPackage(join(storeDirPath, entryName))).hash;
+                        return (await hashPackage(join(storeDirPath, 'store', entryName))).hash;
                     }),
                 ),
                 storeEntryNames,
@@ -520,9 +636,52 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 0,
                     [PackageOutcome.Unchanged]: 3,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
-            assert.isLengthExactly(await readdir(storeDirPath), 3);
+            assert.isLengthExactly(await readdir(join(storeDirPath, 'store')), 3);
+        });
+    });
+
+    it('moves store entries in from the flat store layout of earlier versions', async () => {
+        await withTestDirs(async ({rootDirPath, storeDirPath}) => {
+            await nodeModulesLink({
+                rootDirPath,
+                storeDirPath,
+            });
+            const storeEntryNames = await readdir(join(storeDirPath, 'store'));
+            await awaitedForEach(storeEntryNames, async (entryName) => {
+                await cp(join(storeDirPath, 'store', entryName), join(storeDirPath, entryName), {
+                    recursive: true,
+                });
+            });
+            /** One entry exists in both places, like after an interrupted move. */
+            await awaitedForEach(storeEntryNames.slice(1), async (entryName) => {
+                await rm(join(storeDirPath, 'store', entryName), {
+                    recursive: true,
+                });
+            });
+
+            assert.deepEquals(
+                await nodeModulesLink({
+                    rootDirPath,
+                    storeDirPath,
+                }),
+                {
+                    [PackageOutcome.Stored]: 0,
+                    [PackageOutcome.Cloned]: 0,
+                    [PackageOutcome.Unchanged]: 6,
+                    [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
+                },
+            );
+            assert.deepEquals(await readdir(storeDirPath), [
+                'store',
+            ]);
+            assert.deepEquals(
+                (await readdir(join(storeDirPath, 'store'))).toSorted(),
+                storeEntryNames.toSorted(),
+            );
         });
     });
 
@@ -545,6 +704,7 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 6,
                     [PackageOutcome.Unchanged]: 0,
                     [PackageOutcome.Skipped]: 0,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
         });
@@ -552,9 +712,10 @@ describe(nodeModulesLink.name, () => {
 
     itWithPermissions('explains a store that clones cannot be written to', async () => {
         await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
-            await mkdir(storeDirPath, {
-                mode: 0o555,
+            await mkdir(join(storeDirPath, 'store'), {
+                recursive: true,
             });
+            await chmod(join(storeDirPath, 'store'), 0o555);
             try {
                 await assert.throws(
                     nodeModulesLink({
@@ -567,13 +728,16 @@ describe(nodeModulesLink.name, () => {
                     },
                 );
             } finally {
-                await chmod(storeDirPath, 0o755);
+                await chmod(join(storeDirPath, 'store'), 0o755);
             }
         });
     });
 
     itWithPermissions('skips package folders that cannot be read', async () => {
         await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
+            await writeLockAndInstallRecord({
+                rootDirPath,
+            });
             await chmod(join(nodeModulesDirPaths[0], 'shared', 'index.js'), 0o000);
 
             assert.deepEquals(
@@ -586,8 +750,58 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Cloned]: 2,
                     [PackageOutcome.Unchanged]: 0,
                     [PackageOutcome.Skipped]: 1,
+                    [PackageOutcome.Excluded]: 0,
                 },
             );
+            /** Populating from it would leave the skipped package out. */
+            assert.isLengthExactly(await readLockfileSnapshotNames(storeDirPath), 0);
+        });
+    });
+
+    (
+        [
+            {
+                description: 'a package version npm did not install',
+                installedPackages: {
+                    'node_modules/shared': {
+                        version: '2.0.0',
+                    },
+                },
+            },
+            {
+                description: 'a package npm installed that the lockfile lacks',
+                installedPackages: {
+                    'node_modules/shared': lockfilePackages['node_modules/shared'],
+                    'node_modules/extra': {
+                        version: '1.0.0',
+                    },
+                },
+            },
+            {
+                description: 'a package the lockfile has that npm did not install',
+                installedPackages: {},
+            },
+            {
+                description: 'a record of the install that cannot be read',
+                installedPackages: {
+                    'node_modules/shared': 'not a package',
+                },
+            },
+        ] as const
+    ).forEach(({description, installedPackages}) => {
+        it(`records nothing for populate when node_modules has ${description}`, async () => {
+            await withTestDirs(async ({rootDirPath, storeDirPath}) => {
+                await writeLockAndInstallRecord({
+                    rootDirPath,
+                    installedPackages,
+                });
+                await nodeModulesLink({
+                    rootDirPath,
+                    storeDirPath,
+                });
+
+                assert.isLengthExactly(await readLockfileSnapshotNames(storeDirPath), 0);
+            });
         });
     });
 
@@ -624,6 +838,327 @@ describe(nodeModulesLink.name, () => {
                 }),
                 {
                     matchMessage: 'Install its dependencies first.',
+                },
+            );
+        });
+    });
+});
+
+describe(populateNodeModules.name, () => {
+    it('restores every node_modules directory from a run with the same lockfile', async () => {
+        await mkdir(notCommittedDirPath, {
+            recursive: true,
+        });
+        const linkMethods = removeDuplicates([
+            LinkMethod.Hardlink,
+            LinkMethod.Copy,
+            await detectLinkMethod(notCommittedDirPath),
+        ]);
+
+        await awaitedForEach(linkMethods, async (linkMethod) => {
+            await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
+                const [
+                    firstDirPath,
+                    secondDirPath,
+                ] = nodeModulesDirPaths;
+                const runParams = {
+                    rootDirPath,
+                    storeDirPath,
+                    linkMethod,
+                    excludedPackageNames: [
+                        '@scope/shared',
+                    ],
+                };
+                await writeLockAndInstallRecord({
+                    rootDirPath,
+                });
+                await symlink(
+                    join('..', 'shared', 'index.js'),
+                    join(firstDirPath, '.bin', 'shared'),
+                );
+                await mkdir(join(firstDirPath, '.cache'));
+                await nodeModulesLink(runParams);
+                /** Like `patch-package` does, after an earlier run already stored the package. */
+                await writeFile(join(secondDirPath, '@scope', 'shared', 'index.js'), 'patched');
+                await nodeModulesLink(runParams);
+
+                /** One directory is replaced, the other is missing like in a fresh checkout. */
+                await writeFile(join(firstDirPath, 'stale.js'), 'stale');
+                await rm(secondDirPath, {
+                    recursive: true,
+                });
+                assert.deepEquals(await populateNodeModules(runParams), nodeModulesDirPaths);
+
+                assert.deepEquals(
+                    await Promise.all([
+                        readdir(firstDirPath),
+                        readdir(secondDirPath),
+                        readlink(join(firstDirPath, '.bin', 'shared')),
+                        readFile(
+                            join(secondDirPath, 'with-nested', 'node_modules', 'inner', 'index.js'),
+                            'utf8',
+                        ),
+                        readFile(join(secondDirPath, '@scope', 'shared', 'index.js'), 'utf8'),
+                    ]),
+                    [
+                        [
+                            '.bin',
+                            '.node-modules-link.json',
+                            '.package-lock.json',
+                            '@scope',
+                            'second',
+                            'shared',
+                            'with-nested',
+                            'without-node-modules',
+                        ],
+                        [
+                            '.bin',
+                            '.node-modules-link.json',
+                            '@scope',
+                            'shared',
+                            'with-nested',
+                        ],
+                        join('..', 'shared', 'index.js'),
+                        'inner',
+                        'patched',
+                    ],
+                );
+
+                async function readInodes(packageName: string) {
+                    const packageDirPath = join(secondDirPath, packageName);
+                    const {hash} = await hashPackage(packageDirPath);
+                    return await Promise.all(
+                        [
+                            packageDirPath,
+                            join(storeDirPath, 'store', hash),
+                        ].map(async (dirPath) => (await lstat(join(dirPath, 'index.js'))).ino),
+                    );
+                }
+                const [
+                    linkedInodes,
+                    excludedInodes,
+                ] = await Promise.all([
+                    readInodes('shared'),
+                    readInodes(join('@scope', 'shared')),
+                ]);
+                assert.deepEquals(
+                    {
+                        isLinkedShared: linkedInodes[0] === linkedInodes[1],
+                        isExcludedShared: excludedInodes[0] === excludedInodes[1],
+                    },
+                    {
+                        isLinkedShared: linkMethod === LinkMethod.Hardlink,
+                        /** Excluded packages get their own files, so they can be edited in place. */
+                        isExcludedShared: false,
+                    },
+                    linkMethod,
+                );
+
+                /** The populated folders are recorded, so the next run doesn't read them again. */
+                assert.deepEquals(
+                    await nodeModulesLink(runParams),
+                    {
+                        [PackageOutcome.Stored]: 0,
+                        [PackageOutcome.Cloned]: 0,
+                        [PackageOutcome.Unchanged]: 4,
+                        [PackageOutcome.Skipped]: 0,
+                        [PackageOutcome.Excluded]: 2,
+                    },
+                    linkMethod,
+                );
+            });
+        });
+    });
+
+    it('restores workspaces recorded through a symlinked root', async () => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
+            const linkedRootDirPath = join(dirname(rootDirPath), 'linked-root');
+            await symlink(rootDirPath, linkedRootDirPath);
+            await writeLockAndInstallRecord({
+                rootDirPath,
+            });
+            await nodeModulesLink({
+                rootDirPath: linkedRootDirPath,
+                storeDirPath,
+            });
+
+            assert.deepEquals(
+                await populateNodeModules({
+                    rootDirPath,
+                    storeDirPath,
+                }),
+                nodeModulesDirPaths,
+            );
+        });
+    });
+
+    it('rejects a snapshot whose store entries were deleted', async () => {
+        await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
+            await writeLockAndInstallRecord({
+                rootDirPath,
+            });
+            await nodeModulesLink({
+                rootDirPath,
+                storeDirPath,
+            });
+            await rm(
+                join(
+                    storeDirPath,
+                    'store',
+                    (await hashPackage(join(nodeModulesDirPaths[0], 'shared'))).hash,
+                ),
+                {
+                    recursive: true,
+                },
+            );
+
+            await assert.throws(
+                populateNodeModules({
+                    rootDirPath,
+                    storeDirPath,
+                }),
+                {
+                    matchMessage: 'no complete node_modules snapshot',
+                },
+            );
+            assert.isIn('shared', await readdir(nodeModulesDirPaths[0]));
+        });
+    });
+
+    (
+        [
+            {
+                description: 'a node_modules directory outside the checkout',
+                nodeModulesPath: join('..', 'node_modules'),
+            },
+            {
+                description: 'a node_modules directory behind a symlink out of the checkout',
+                nodeModulesPath: join('linked', 'node_modules'),
+            },
+            {
+                description: 'a directory not named node_modules',
+                nodeModulesPath: 'src',
+            },
+            {
+                description: 'a package outside its node_modules directory',
+                packagePath: join('..', 'shared'),
+            },
+            {
+                description: 'a store entry outside the store',
+                hash: join('..', 'outside'),
+            },
+            {
+                description: 'a skeleton outside the store',
+                skeletonHash: join('..', 'lockfile-snapshots'),
+            },
+        ] as const
+    ).forEach(
+        ({
+            description,
+            nodeModulesPath = 'node_modules',
+            packagePath = 'shared',
+            hash = 'a'.repeat(64),
+            skeletonHash = 'a'.repeat(64),
+        }: Readonly<
+            {
+                description: string;
+            } & PartialWithUndefined<{
+                nodeModulesPath: string;
+                packagePath: string;
+                hash: string;
+                skeletonHash: string;
+            }>
+        >) => {
+            it(`rejects a snapshot with ${description}`, async () => {
+                await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
+                    await writeLockAndInstallRecord({
+                        rootDirPath,
+                    });
+                    await nodeModulesLink({
+                        rootDirPath,
+                        storeDirPath,
+                    });
+                    const [snapshotName] = await readLockfileSnapshotNames(storeDirPath);
+                    assert.isDefined(snapshotName);
+                    const outsideFilePath = join(
+                        rootDirPath,
+                        '..',
+                        'outside',
+                        'node_modules',
+                        'kept',
+                    );
+                    await mkdir(dirname(outsideFilePath), {
+                        recursive: true,
+                    });
+                    await writeFile(outsideFilePath, '');
+                    await symlink(join('..', 'outside'), join(rootDirPath, 'linked'));
+                    await writeFile(
+                        join(storeDirPath, 'lockfile-snapshots', snapshotName),
+                        JSON.stringify([
+                            {
+                                nodeModulesPath,
+                                skeletonHash,
+                                packages: {
+                                    [packagePath]: {
+                                        hash,
+                                        isExcluded: false,
+                                    },
+                                },
+                            },
+                        ]),
+                    );
+
+                    await assert.throws(
+                        populateNodeModules({
+                            rootDirPath,
+                            storeDirPath,
+                        }),
+                        {
+                            matchMessage: 'points outside its checkout or store',
+                        },
+                    );
+                    assert.isIn('shared', await readdir(nodeModulesDirPaths[0]));
+                    assert.isIn('kept', await readdir(dirname(outsideFilePath)));
+                });
+            });
+        },
+    );
+
+    it('rejects a lockfile no run has recorded', async () => {
+        await withTestDirs(async ({rootDirPath, storeDirPath}) => {
+            await writeLockAndInstallRecord({
+                rootDirPath,
+            });
+            await nodeModulesLink({
+                rootDirPath,
+                storeDirPath,
+            });
+            await writeLockAndInstallRecord({
+                rootDirPath,
+                lockfileVersion: 2,
+            });
+
+            await assert.throws(
+                populateNodeModules({
+                    rootDirPath,
+                    storeDirPath,
+                }),
+                {
+                    matchMessage: 'no complete node_modules snapshot',
+                },
+            );
+        });
+    });
+
+    it('rejects a root without package-lock.json', async () => {
+        await withTestDirs(async ({rootDirPath, storeDirPath}) => {
+            await assert.throws(
+                populateNodeModules({
+                    rootDirPath,
+                    storeDirPath,
+                }),
+                {
+                    matchMessage: 'No package-lock.json',
                 },
             );
         });

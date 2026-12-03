@@ -9,18 +9,24 @@ import {
     type NodeModulesLinkConfig,
     nodeModulesLinkConfigShape,
 } from './node-modules-link-config.js';
-import {defaultStoreDirPath, nodeModulesLink, unlinkPackages} from './node-modules-link.js';
+import {
+    defaultStoreDirPath,
+    nodeModulesLink,
+    populateNodeModules,
+    unlinkPackages,
+} from './node-modules-link.js';
 
 enum CliCommand {
     Run = 'run',
     Unlink = 'unlink',
+    Populate = 'populate',
 }
 
 const args = parseArgs(
     process.argv,
     {
         command: {
-            description: `'${CliCommand.Run}' (the default) deduplicates package folders. '${CliCommand.Unlink}' gives the named packages their own copy of every file again, so they can be edited in place (like by patch-package). Also exclude them, or the next run links them again.`,
+            description: `'${CliCommand.Run}' (the default) deduplicates package folders. '${CliCommand.Unlink}' gives the named packages their own copy of every file again, so they can be edited in place (like by patch-package). Also exclude them, or the next run links them again. '${CliCommand.Populate}' replaces every node_modules directory with clones from the store, as recorded by an earlier run on a checkout with the same package-lock.json. Use it instead of npm ci.`,
             position: 0,
             type: CliCommand,
         },
@@ -64,7 +70,7 @@ const args = parseArgs(
         packageJsonPath: resolve(import.meta.dirname, '..', 'package.json'),
         importMeta: import.meta,
         commandDescription:
-            'Deduplicate node_modules package folders across checkouts by cloning them from a shared store.',
+            'Deduplicate node_modules package folders across checkouts by cloning them from a shared store, or populate node_modules in a new checkout from that store.',
     },
 );
 
@@ -88,12 +94,13 @@ async function readConfig(configPath: string) {
 try {
     const config = args.config ? await readConfig(args.config) : undefined;
     const rootDirPath = args.root || config?.root || '.';
+    const storeDirPath = args.store || config?.store || undefined;
 
     const commands: Record<CliCommand, () => Promise<void>> = {
         async [CliCommand.Run]() {
             const result = await nodeModulesLink({
                 rootDirPath,
-                storeDirPath: args.store || config?.store || undefined,
+                storeDirPath,
                 excludedPackageNames: [
                     ...(config?.exclude ?? []),
                     ...args.exclude,
@@ -121,6 +128,13 @@ try {
                 packageNames: args.packageNames,
             });
             log.success(`Unlinked ${args.packageNames.join(', ')}.`);
+        },
+        async [CliCommand.Populate]() {
+            const nodeModulesDirPaths = await populateNodeModules({
+                rootDirPath,
+                storeDirPath,
+            });
+            log.success(`Populated ${nodeModulesDirPaths.length} node_modules directories.`);
         },
     };
 

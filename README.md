@@ -36,7 +36,7 @@ npx nmlink --config node-modules-link.json
 {
     "exclude": ["lodash"],
     "root": ".",
-    "store": "../node-modules-link-store"
+    "store": "../nmlink-store"
 }
 ```
 
@@ -47,7 +47,7 @@ For a typed TypeScript config, use the exported `NodeModulesLinkConfig` type:
 import type {NodeModulesLinkConfig} from 'node-modules-link';
 
 export default {
-    store: '../node-modules-link-store',
+    store: '../nmlink-store',
     exclude: [
         'lodash',
     ],
@@ -62,16 +62,32 @@ To edit a package in place (like with `patch-package`), first give it its own co
 npx nmlink unlink lodash @types/node
 ```
 
+### Populating a new checkout
+
+Each run also records which store entries make up every `node_modules` directory, keyed by the hash of the root `package-lock.json`. In another checkout with the same `package-lock.json`, populate `node_modules` from the store instead of running `npm ci`:
+
+```sh
+npx nmlink populate
+```
+
+This replaces every `node_modules` directory (the root's and each workspace's) and fails without changing anything if no run has recorded that `package-lock.json` yet. Only `node_modules` is restored: install scripts that write elsewhere (like a root `prepare` script) don't run.
+
+A run records nothing when it skipped any package, or when `node_modules` doesn't match `package-lock.json` (like after a pull that changed it, before `npm install`). Excluded packages are still stored, as independent copies on a volume that can't clone, so populated checkouts can edit them in place too.
+
 ### API
 
 ```TypeScript
-import {nodeModulesLink, unlinkPackages} from 'node-modules-link';
+import {nodeModulesLink, populateNodeModules, unlinkPackages} from 'node-modules-link';
 
 await nodeModulesLink({
     rootDirPath: '.',
     excludedPackageNames: [
         'lodash',
     ],
+});
+
+await populateNodeModules({
+    rootDirPath: '.',
 });
 
 await unlinkPackages({
@@ -94,9 +110,12 @@ On a volume that can't clone (like ext4 or NTFS), node-modules-link builds each 
 
 -   Symlinked packages (like npm workspace links) and dot entries (like `.bin`) are left alone.
 -   Each `node_modules` directory gets a `.node-modules-link.json` file so the next run skips folders it already handled.
+-   Everything else in a `node_modules` directory (like `.bin` and workspace links, but not other dot entries like `.cache`) is stored as one more store entry, for `populate`.
 -   A package folder that changes or goes missing mid-run (like during a concurrent install), or that can't be fully read or moved, is skipped.
 
 ## The store
+
+The store is `~/.nmlink-store` unless set with `--store`. Store entries go in its `store` folder, and `populate`'s records in its `lockfile-snapshots` folder.
 
 The store only grows: nothing removes package versions that no checkout uses anymore. Clones and hardlinks don't depend on the store after they're made, so deleting the whole store is always safe. The next run rebuilds it.
 

@@ -1,22 +1,47 @@
 // cspell:words apfs
+import {check} from '@augment-vir/assert';
 import {
+    arrayToObject,
     awaitedBlockingMap,
     awaitedFilter,
+    getObjectTypedEntries,
+    getObjectTypedKeys,
+    getObjectTypedValues,
     log,
     type PartialWithUndefined,
-    typedObjectFromEntries,
 } from '@augment-vir/common';
 import {execFile} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
-import {cp, lstat, mkdir, readdir, rename, rm, writeFile} from 'node:fs/promises';
+import {createHash, randomUUID} from 'node:crypto';
+import {
+    cp,
+    lstat,
+    mkdir,
+    readdir,
+    readFile,
+    realpath,
+    rename,
+    rm,
+    writeFile,
+} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {basename, dirname, join, relative, resolve} from 'node:path';
+import {basename, dirname, isAbsolute, join, relative, resolve} from 'node:path';
 import {promisify} from 'node:util';
-import {defineShape, parseJsonWithShape, readJsonWithShape, recordShape} from 'object-shape-tester';
+import {
+    defineShape,
+    optionalShape,
+    parseJsonWithShape,
+    readJsonWithShape,
+    recordShape,
+} from 'object-shape-tester';
 import {catchMissingPath, hasErrorCode} from './util/error-code.js';
-import {detectLinkMethod, linkFolder, type LinkMethod} from './util/link-folder.js';
+import {detectLinkMethod, linkFolder, LinkMethod} from './util/link-folder.js';
 import {mapInBatches} from './util/map-in-batches.js';
-import {hashPackage, isUnchangedSince, type PackageSnapshot} from './util/package-snapshot.js';
+import {
+    hashPackage,
+    isUnchangedSince,
+    packageHashPattern,
+    type PackageSnapshot,
+} from './util/package-snapshot.js';
 
 /**
  * The default store location. Clones only work within one volume, so this must be on the same
@@ -24,7 +49,9 @@ import {hashPackage, isUnchangedSince, type PackageSnapshot} from './util/packag
  *
  * @category Internal
  */
-export const defaultStoreDirPath = join(homedir(), '.node-modules-link-store');
+export const defaultStoreDirPath = join(homedir(), '.nmlink-store');
+/** The default store location of earlier versions, moved into {@link defaultStoreDirPath}. */
+const legacyDefaultStoreDirPath = join(homedir(), '.node-modules-link-store');
 
 /**
  * What happened to each package folder during {@link nodeModulesLink}.
@@ -43,6 +70,11 @@ export enum PackageOutcome {
      * during an npm install), or because part of it can't be read or moved.
      */
     Skipped = 'skipped',
+    /**
+     * The folder was left alone because its package is excluded. The store holds an independent
+     * copy of it, so {@link populateNodeModules} can restore it.
+     */
+    Excluded = 'excluded',
 }
 
 /**
@@ -65,7 +97,8 @@ export type NodeModulesLinkParams = {
     /**
      * Package names (like `lodash` or `@types/node`) whose top-level package folders are left
      * alone, like ones that `patch-package` edits. Use {@link unlinkPackages} first if they were
-     * already linked.
+     * already linked. They're still stored (as independent copies on a volume that can't clone) for
+     * {@link populateNodeModules}.
      */
     excludedPackageNames: ReadonlyArray<string>;
 }>;
@@ -107,6 +140,59 @@ const workspacesShape = defineShape([
 ]);
 /** How many package folders are processed at once. */
 const packageBatchSize = 8;
+/**
+ * Each run that skips nothing, on `node_modules` directories that match `package-lock.json`,
+ * records every `node_modules` directory's store entries here, in a file named after the hash of
+ * the root `package-lock.json`, for {@link populateNodeModules}.
+ */
+const lockfileSnapshotsDirName = 'lockfile-snapshots';
+/** Holds the store entries, so the store's other folders never share a directory with them. */
+const storeEntriesDirName = 'store';
+const lockfileSnapshotShape = defineShape([
+    {
+        /** Relative to the root, like `node_modules` or `packages/my-package/node_modules`. */
+        nodeModulesPath: '',
+        /** The store entry for everything in the directory besides its package folders. */
+        skeletonHash: '',
+        /** Keyed by each package folder's path, relative to its `node_modules` directory. */
+        packages: recordShape({
+            keys: '',
+            values: {
+                hash: '',
+                isExcluded: false,
+            },
+        }),
+    },
+]);
+/**
+ * The parts of `package-lock.json`, and of npm's record of what it installed
+ * (`node_modules/.package-lock.json`), that are compared.
+ */
+const lockfilePackagesShape = defineShape({
+    /** Keyed by each package folder's path, relative to the root. */
+    packages: recordShape({
+        keys: '',
+        values: {
+            version: optionalShape(''),
+            resolved: optionalShape(''),
+            optional: optionalShape(false),
+        },
+    }),
+});
+/**
+ * The only dot entries npm itself writes into a `node_modules` directory. Others (like `.cache`)
+ * belong to other tools.
+ */
+const npmDotEntryNames = [
+    '.bin',
+    '.package-lock.json',
+];
+/** Copies that are safe to edit in place without changing the store or other checkouts. */
+const editableLinkMethods: Record<LinkMethod, LinkMethod> = {
+    [LinkMethod.Clone]: LinkMethod.Clone,
+    [LinkMethod.Hardlink]: LinkMethod.Copy,
+    [LinkMethod.Copy]: LinkMethod.Copy,
+};
 const skippedResult = {
     outcome: PackageOutcome.Skipped,
     state: undefined,
@@ -125,6 +211,9 @@ const skippedResult = {
  *
  * Disk usage tools like `du` count each clone at full size; use `df` to see the space reclaimed.
  *
+ * Also records which store entries make up each `node_modules` directory, for
+ * {@link populateNodeModules}.
+ *
  * @category Main
  */
 export async function nodeModulesLink({
@@ -133,119 +222,492 @@ export async function nodeModulesLink({
     linkMethod,
     excludedPackageNames = [],
 }: Readonly<NodeModulesLinkParams>) {
+    const {absoluteStoreDirPath, storeEntriesDirPath} = await prepareStore(storeDirPath);
+    const resolvedLinkMethod = linkMethod ?? (await detectLinkMethod(storeEntriesDirPath));
+    const nodeModulesDirPaths = await findNodeModulesDirPaths(rootDirPath);
+    /** Npm can report workspace paths with or without the symlinks in `rootDirPath` resolved. */
+    const realRootDirPath = await realpath(rootDirPath);
+    const lockfileHash = await hashInstalledLockfile(rootDirPath);
+
+    const dirResults = await awaitedBlockingMap(nodeModulesDirPaths, async (nodeModulesDirPath) => {
+        const [
+            previousStates,
+            packageDirPaths,
+        ] = await Promise.all([
+            readState(nodeModulesDirPath),
+            /** The directory was removed (like by deleting its checkout) mid-run. */
+            catchMissingPath(async () => await listPackageDirPaths(nodeModulesDirPath)),
+        ]);
+        /* c8 ignore start: only reachable when another process deletes the directory mid-run */
+        if (!packageDirPaths) {
+            return {
+                packageResults: [],
+                lockfileSnapshotEntry: undefined,
+            };
+        }
+        /* c8 ignore stop */
+
+        const excludedPackageDirPaths = excludedPackageNames.map((packageName) => {
+            return join(nodeModulesDirPath, packageName);
+        });
+
+        const packageResults = await mapInBatches(
+            packageDirPaths,
+            packageBatchSize,
+            async (packageDirPath) => {
+                const relativePath = relative(nodeModulesDirPath, packageDirPath);
+                try {
+                    return {
+                        relativePath,
+                        ...(await dedupePackage({
+                            packageDirPath,
+                            storeDirPath: storeEntriesDirPath,
+                            linkMethod: resolvedLinkMethod,
+                            previousState: previousStates[relativePath],
+                            isExcluded: excludedPackageDirPaths.includes(packageDirPath),
+                        })),
+                    };
+                } catch (error) {
+                    if (
+                        hasErrorCode(error, [
+                            'EACCES',
+                            'EBUSY',
+                            'EPERM',
+                        ])
+                    ) {
+                        log.warning(
+                            `Skipped '${packageDirPath}' because part of it can't be read or moved.`,
+                        );
+                    } else if (
+                        /** ENOENT means something else (like an npm install) removed files mid-run. */
+                        !hasErrorCode(error, 'ENOENT')
+                    ) {
+                        throw error;
+                    }
+                    return {
+                        relativePath,
+                        ...skippedResult,
+                    };
+                }
+            },
+        );
+
+        /** The directory was removed (like by deleting its checkout) mid-run. */
+        await catchMissingPath(async () => {
+            await writeState(
+                nodeModulesDirPath,
+                arrayToObject(
+                    packageResults,
+                    ({relativePath, state, outcome}) => {
+                        return state && outcome !== PackageOutcome.Excluded
+                            ? {
+                                  key: relativePath,
+                                  value: state,
+                              }
+                            : undefined;
+                    },
+                    {
+                        useRequired: true,
+                    },
+                ),
+            );
+        });
+
+        const storedPackages = arrayToObject(
+            packageResults,
+            ({relativePath, outcome, state}) => {
+                return state
+                    ? {
+                          key: relativePath,
+                          value: {
+                              hash: state.hash,
+                              isExcluded: outcome === PackageOutcome.Excluded,
+                          },
+                      }
+                    : undefined;
+            },
+            {
+                useRequired: true,
+            },
+        );
+        const skeletonHash =
+            lockfileHash &&
+            getObjectTypedKeys(storedPackages).length === packageResults.length &&
+            (await catchMissingPath(async () => {
+                return await storeSkeleton({
+                    nodeModulesDirPath,
+                    packageDirPaths,
+                    storeDirPath: storeEntriesDirPath,
+                });
+            }));
+
+        return {
+            packageResults,
+            lockfileSnapshotEntry: skeletonHash
+                ? {
+                      nodeModulesPath: relative(
+                          realRootDirPath,
+                          await realpath(nodeModulesDirPath),
+                      ),
+                      skeletonHash,
+                      packages: storedPackages,
+                  }
+                : undefined,
+        };
+    });
+
+    const lockfileSnapshot = dirResults
+        .map(({lockfileSnapshotEntry}) => lockfileSnapshotEntry)
+        .filter(check.isDefined) satisfies typeof lockfileSnapshotShape.runtimeType;
+    if (
+        lockfileHash &&
+        lockfileSnapshot.length === dirResults.length &&
+        /** A changed lockfile means an install ran mid-run, so the folders may not match it. */
+        lockfileHash === (await hashInstalledLockfile(rootDirPath))
+    ) {
+        const lockfileSnapshotPath = getLockfileSnapshotPath({
+            storeDirPath: absoluteStoreDirPath,
+            lockfileHash,
+        });
+        await mkdir(dirname(lockfileSnapshotPath), {
+            recursive: true,
+        });
+        /** Written aside first so a crash never leaves a partial snapshot. */
+        const tempSnapshotPath = `${lockfileSnapshotPath}.${randomUUID()}.tmp`;
+        await writeFile(tempSnapshotPath, JSON.stringify(lockfileSnapshot));
+        await rename(tempSnapshotPath, lockfileSnapshotPath);
+    }
+
+    return dirResults
+        .flatMap(({packageResults}) => packageResults)
+        .reduce(
+            (result, {outcome}) => {
+                return {
+                    ...result,
+                    [outcome]: result[outcome] + 1,
+                };
+            },
+            {
+                [PackageOutcome.Stored]: 0,
+                [PackageOutcome.Cloned]: 0,
+                [PackageOutcome.Unchanged]: 0,
+                [PackageOutcome.Skipped]: 0,
+                [PackageOutcome.Excluded]: 0,
+            } satisfies NodeModulesLinkResult,
+        );
+}
+
+/** Resolves to `undefined` when the root has no `package-lock.json`. */
+async function hashLockfile(rootDirPath: string) {
+    const lockfile = await readLockfile(rootDirPath);
+    return lockfile && hashLockfileContents(lockfile);
+}
+
+/**
+ * Same as {@link hashLockfile}, but resolves to `undefined`, with a warning, when npm's record of
+ * what it installed (`node_modules/.package-lock.json`) doesn't match the lockfile, like after a
+ * pull that changed the lockfile but before the next install.
+ */
+async function hashInstalledLockfile(rootDirPath: string) {
+    const [
+        lockfile,
+        installedPackages,
+    ] = await Promise.all([
+        readLockfile(rootDirPath),
+        catchMissingPath(async () => {
+            return await readFile(join(rootDirPath, 'node_modules', '.package-lock.json'));
+        }).then(parseLockfilePackages),
+    ]);
+    if (!lockfile) {
+        return undefined;
+    }
+    const packages = parseLockfilePackages(lockfile);
+    if (!packages || !installedPackages) {
+        warnOfMismatchedLockfile(rootDirPath);
+        return undefined;
+    }
+    const isInstalled =
+        getObjectTypedEntries(packages).every(
+            ([
+                packagePath,
+                {version, resolved, optional},
+            ]) => {
+                const installedPackage = installedPackages[packagePath];
+                /** Npm leaves out the root project and optional packages it didn't install. */
+                return installedPackage
+                    ? installedPackage.version === version && installedPackage.resolved === resolved
+                    : !packagePath || !!optional;
+            },
+        ) && getObjectTypedKeys(installedPackages).every((packagePath) => packagePath in packages);
+
+    if (!isInstalled) {
+        warnOfMismatchedLockfile(rootDirPath);
+        return undefined;
+    }
+    return hashLockfileContents(lockfile);
+}
+
+async function readLockfile(rootDirPath: string) {
+    return await catchMissingPath(async () => {
+        return await readFile(join(rootDirPath, 'package-lock.json'));
+    });
+}
+
+function hashLockfileContents(lockfile: Readonly<Buffer>) {
+    return createHash('sha256').update(lockfile).digest('hex');
+}
+
+function parseLockfilePackages(lockfile: Readonly<Buffer> | undefined) {
+    try {
+        return lockfile && parseJsonWithShape(lockfile.toString(), lockfilePackagesShape).packages;
+    } catch {
+        /** A corrupt or pre-npm-7 lockfile can't be compared, so nothing is recorded. */
+        return undefined;
+    }
+}
+
+function warnOfMismatchedLockfile(rootDirPath: string) {
+    log.warning(
+        `Recorded nothing for populate because '${join(rootDirPath, 'node_modules')}' doesn't match package-lock.json. Run npm install first.`,
+    );
+}
+
+/**
+ * Creates the store's folders and moves in store entries left in the flat layout of earlier
+ * versions: at the top of the store, or in {@link legacyDefaultStoreDirPath}.
+ */
+async function prepareStore(storeDirPath: string) {
     const absoluteStoreDirPath = resolve(storeDirPath);
-    await mkdir(absoluteStoreDirPath, {
+    const storeEntriesDirPath = join(absoluteStoreDirPath, storeEntriesDirName);
+    await mkdir(storeEntriesDirPath, {
         recursive: true,
     });
-    const resolvedLinkMethod = linkMethod ?? (await detectLinkMethod(absoluteStoreDirPath));
-    const nodeModulesDirPaths = await findNodeModulesDirPaths(rootDirPath);
+    await moveStoreEntries({
+        sourceDirPath: absoluteStoreDirPath,
+        storeEntriesDirPath,
+    });
+    if (absoluteStoreDirPath === defaultStoreDirPath) {
+        await moveStoreEntries({
+            sourceDirPath: legacyDefaultStoreDirPath,
+            storeEntriesDirPath,
+        });
+        await removeFolder(legacyDefaultStoreDirPath);
+    }
+    return {
+        absoluteStoreDirPath,
+        storeEntriesDirPath,
+    };
+}
 
-    const packageResults = (
-        await awaitedBlockingMap(nodeModulesDirPaths, async (nodeModulesDirPath) => {
-            const [
-                previousStates,
-                packageDirPaths,
-            ] = await Promise.all([
-                readState(nodeModulesDirPath),
-                /** The directory was removed (like by deleting its checkout) mid-run. */
-                catchMissingPath(async () => await listPackageDirPaths(nodeModulesDirPath)),
-            ]);
-            /* c8 ignore start: only reachable when another process deletes the directory mid-run */
-            if (!packageDirPaths) {
-                return [];
-            }
-            /* c8 ignore stop */
-
-            const excludedPackageDirPaths = excludedPackageNames.map((packageName) => {
-                return join(nodeModulesDirPath, packageName);
-            });
-
-            const dirResults = await mapInBatches(
-                packageDirPaths.filter((packageDirPath) => {
-                    return !excludedPackageDirPaths.includes(packageDirPath);
-                }),
-                packageBatchSize,
-                async (packageDirPath) => {
-                    const relativePath = relative(nodeModulesDirPath, packageDirPath);
-                    try {
-                        return {
-                            relativePath,
-                            ...(await dedupePackage({
-                                packageDirPath,
-                                storeDirPath: absoluteStoreDirPath,
-                                linkMethod: resolvedLinkMethod,
-                                previousState: previousStates[relativePath],
-                            })),
-                        };
-                    } catch (error) {
-                        if (
-                            hasErrorCode(error, [
-                                'EACCES',
-                                'EBUSY',
-                                'EPERM',
-                            ])
-                        ) {
-                            log.warning(
-                                `Skipped '${packageDirPath}' because part of it can't be read or moved.`,
-                            );
-                        } else if (
-                            /**
-                             * ENOENT means something else (like an npm install) removed files
-                             * mid-run.
-                             */
-                            !hasErrorCode(error, 'ENOENT')
-                        ) {
-                            throw error;
-                        }
-                        return {
-                            relativePath,
-                            ...skippedResult,
-                        };
-                    }
-                },
-            );
-
-            /** The directory was removed (like by deleting its checkout) mid-run. */
+async function moveStoreEntries({
+    sourceDirPath,
+    storeEntriesDirPath,
+}: Readonly<{sourceDirPath: string; storeEntriesDirPath: string}>) {
+    const entryNames = (await catchMissingPath(async () => await readdir(sourceDirPath))) ?? [];
+    await mapInBatches(
+        entryNames.filter((entryName) => packageHashPattern.test(entryName)),
+        packageBatchSize,
+        async (entryName) => {
+            const sourcePath = join(sourceDirPath, entryName);
+            /** Another run can move or remove the same entry first. */
             await catchMissingPath(async () => {
-                await writeFile(
-                    join(nodeModulesDirPath, stateFileName),
-                    JSON.stringify(
-                        typedObjectFromEntries(
-                            dirResults.flatMap(({relativePath, state}) => {
-                                return state
-                                    ? [
-                                          [
-                                              relativePath,
-                                              state,
-                                          ] satisfies [
-                                              string,
-                                              PackageState,
-                                          ],
-                                      ]
-                                    : [];
-                            }),
-                        ) satisfies typeof stateShape.runtimeType,
-                    ),
-                );
+                const isMoved = await renameUnlessPresent({
+                    sourcePath,
+                    destinationPath: join(storeEntriesDirPath, entryName),
+                });
+                if (!isMoved) {
+                    await removeFolder(sourcePath);
+                }
             });
-
-            return dirResults;
-        })
-    ).flat();
-
-    return packageResults.reduce(
-        (result, {outcome}) => {
-            return {
-                ...result,
-                [outcome]: result[outcome] + 1,
-            };
         },
-        {
-            [PackageOutcome.Stored]: 0,
-            [PackageOutcome.Cloned]: 0,
-            [PackageOutcome.Unchanged]: 0,
-            [PackageOutcome.Skipped]: 0,
-        } satisfies NodeModulesLinkResult,
+    );
+}
+
+function getLockfileSnapshotPath({
+    storeDirPath,
+    lockfileHash,
+}: Readonly<{storeDirPath: string; lockfileHash: string}>) {
+    return join(storeDirPath, lockfileSnapshotsDirName, `${lockfileHash}.json`);
+}
+
+/**
+ * Stores everything in a `node_modules` directory besides its package folders and the dot entries
+ * npm doesn't write, like the `.bin` links and workspace links npm makes. Resolves to the store
+ * entry's name.
+ */
+async function storeSkeleton({
+    nodeModulesDirPath,
+    packageDirPaths,
+    storeDirPath,
+}: Readonly<{
+    nodeModulesDirPath: string;
+    packageDirPaths: ReadonlyArray<string>;
+    storeDirPath: string;
+}>) {
+    return await withTempStorePath(storeDirPath, async (tempStorePath) => {
+        await cp(nodeModulesDirPath, tempStorePath, {
+            recursive: true,
+            verbatimSymlinks: true,
+            filter(sourcePath) {
+                const name = basename(sourcePath);
+                return (
+                    !packageDirPaths.includes(sourcePath) &&
+                    (!name.startsWith('.') || npmDotEntryNames.includes(name))
+                );
+            },
+        });
+        const {hash} = await hashPackage(tempStorePath);
+        await renameUnlessPresent({
+            sourcePath: tempStorePath,
+            destinationPath: join(storeDirPath, hash),
+        });
+        return hash;
+    });
+}
+
+/**
+ * Replaces every `node_modules` directory (the root's and each workspace's) with clones from the
+ * store, as recorded by the last {@link nodeModulesLink} run on a checkout with the same
+ * `package-lock.json` contents. Use it instead of `npm ci` in a new checkout.
+ *
+ * Only `node_modules` is restored: install scripts that write elsewhere (like a root `prepare`
+ * script) don't run.
+ *
+ * Rejects without changing anything when the root has no `package-lock.json` or the store has no
+ * complete snapshot for it. Resolves to the populated `node_modules` directory paths.
+ *
+ * @category Main
+ */
+export async function populateNodeModules({
+    rootDirPath,
+    storeDirPath = defaultStoreDirPath,
+    linkMethod,
+}: Readonly<Pick<NodeModulesLinkParams, 'rootDirPath' | 'storeDirPath' | 'linkMethod'>>) {
+    const absoluteRootDirPath = resolve(rootDirPath);
+    const {absoluteStoreDirPath, storeEntriesDirPath} = await prepareStore(storeDirPath);
+    const lockfileHash = await hashLockfile(absoluteRootDirPath);
+    if (!lockfileHash) {
+        throw new Error(`No package-lock.json in '${absoluteRootDirPath}'.`);
+    }
+    const lockfileSnapshotPath = getLockfileSnapshotPath({
+        storeDirPath: absoluteStoreDirPath,
+        lockfileHash,
+    });
+    const lockfileSnapshot = await catchMissingPath(async () => {
+        return await readJsonWithShape(lockfileSnapshotPath, lockfileSnapshotShape);
+    });
+    const missingSnapshotError = new Error(
+        `The store in '${absoluteStoreDirPath}' has no complete node_modules snapshot for this package-lock.json. Install it with npm and run nmlink once to record one.`,
+    );
+    if (!lockfileSnapshot) {
+        throw missingSnapshotError;
+    }
+    const realRootDirPath = await realpath(absoluteRootDirPath);
+    /**
+     * Every path is checked before anything is replaced, since replacing deletes the old folder.
+     * Real paths keep a symlink in the checkout (like a workspace folder) from leading outside it.
+     */
+    const confinements = await Promise.all(
+        lockfileSnapshot.map(async ({nodeModulesPath, skeletonHash, packages}) => {
+            const nodeModulesDirPath = join(absoluteRootDirPath, nodeModulesPath);
+            return (
+                basename(nodeModulesDirPath) === 'node_modules' &&
+                isInside({
+                    parentPath: realRootDirPath,
+                    path: await realpathOfExisting(nodeModulesDirPath),
+                }) &&
+                getObjectTypedEntries(packages).every(
+                    ([
+                        relativePath,
+                        {hash},
+                    ]) => {
+                        return (
+                            packageHashPattern.test(hash) &&
+                            isInside({
+                                parentPath: nodeModulesDirPath,
+                                path: join(nodeModulesDirPath, relativePath),
+                            })
+                        );
+                    },
+                ) &&
+                packageHashPattern.test(skeletonHash)
+            );
+        }),
+    );
+    if (!confinements.every((isConfined) => isConfined)) {
+        throw new Error(
+            `The node_modules snapshot '${lockfileSnapshotPath}' points outside its checkout or store.`,
+        );
+    }
+    const missingStoreHashes = await awaitedFilter(
+        lockfileSnapshot.flatMap(({skeletonHash, packages}) => {
+            return [
+                skeletonHash,
+                ...getObjectTypedValues(packages).map(({hash}) => hash),
+            ];
+        }),
+        async (hash) => !(await pathExists(join(storeEntriesDirPath, hash))),
+    );
+    if (missingStoreHashes.length) {
+        throw missingSnapshotError;
+    }
+    const resolvedLinkMethod = linkMethod ?? (await detectLinkMethod(storeEntriesDirPath));
+
+    return await awaitedBlockingMap(
+        lockfileSnapshot,
+        async ({nodeModulesPath, skeletonHash, packages}) => {
+            const nodeModulesDirPath = join(absoluteRootDirPath, nodeModulesPath);
+            /** Gives {@link replaceFolder} a folder to replace in a fresh checkout. */
+            await mkdir(nodeModulesDirPath, {
+                recursive: true,
+            });
+            await replaceFolder({
+                folderPath: nodeModulesDirPath,
+                async writeReplacement(tempPath) {
+                    await cp(join(storeEntriesDirPath, skeletonHash), tempPath, {
+                        recursive: true,
+                        verbatimSymlinks: true,
+                    });
+                    const states = await mapInBatches(
+                        getObjectTypedEntries(packages),
+                        packageBatchSize,
+                        async ([
+                            relativePath,
+                            {hash, isExcluded},
+                        ]) => {
+                            const packageDirPath = join(tempPath, relativePath);
+                            await cloneFolder({
+                                sourcePath: join(storeEntriesDirPath, hash),
+                                destinationPath: packageDirPath,
+                                linkMethod: getPackageLinkMethod({
+                                    linkMethod: resolvedLinkMethod,
+                                    isExcluded,
+                                }),
+                            });
+                            if (isExcluded) {
+                                return undefined;
+                            }
+                            const {ino, birthtimeMs} = await lstat(packageDirPath);
+                            return {
+                                key: relativePath,
+                                value: {
+                                    inode: ino,
+                                    birthtimeMs,
+                                    hash,
+                                },
+                            };
+                        },
+                    );
+                    await writeState(
+                        tempPath,
+                        arrayToObject(states, (state) => state, {
+                            useRequired: true,
+                        }),
+                    );
+                },
+            });
+            return nodeModulesDirPath;
+        },
     );
 }
 
@@ -304,6 +766,13 @@ async function listNpmWorkspaces(rootDirPath: string) {
     }
 }
 
+async function writeState(
+    nodeModulesDirPath: string,
+    states: Readonly<typeof stateShape.runtimeType>,
+) {
+    await writeFile(join(nodeModulesDirPath, stateFileName), JSON.stringify(states));
+}
+
 async function readState(dirPath: string) {
     try {
         return await readJsonWithShape(join(dirPath, stateFileName), stateShape);
@@ -353,15 +822,22 @@ async function dedupePackage({
     storeDirPath,
     previousState,
     linkMethod,
+    isExcluded,
 }: Readonly<{
     packageDirPath: string;
     storeDirPath: string;
     linkMethod: LinkMethod;
     previousState: Readonly<PackageState> | undefined;
+    /** Stores the folder as an editable copy and leaves the folder itself alone. */
+    isExcluded: boolean;
 }>) {
     const {ino, birthtimeMs} = await lstat(packageDirPath);
-    /** The store entry is checked too, so a deleted store gets rebuilt by the next run. */
+    /**
+     * The store entry is checked too, so a deleted store gets rebuilt by the next run. An excluded
+     * package may have been edited in place since.
+     */
     if (
+        !isExcluded &&
         previousState?.inode === ino &&
         previousState.birthtimeMs === birthtimeMs &&
         (await pathExists(join(storeDirPath, previousState.hash)))
@@ -384,8 +860,25 @@ async function dedupePackage({
                   inode: ino,
                   birthtimeMs,
               },
-              linkMethod,
+              linkMethod: getPackageLinkMethod({
+                  linkMethod,
+                  isExcluded,
+              }),
           });
+
+    if (isExcluded) {
+        /* c8 ignore next 2: only reachable when another process writes to the package mid-run */
+        return storeResult?.outcome === PackageOutcome.Skipped
+            ? skippedResult
+            : {
+                  outcome: PackageOutcome.Excluded,
+                  state: {
+                      inode: ino,
+                      birthtimeMs,
+                      hash: snapshot.hash,
+                  },
+              };
+    }
 
     return (
         storeResult ??
@@ -419,8 +912,7 @@ async function storePackage({
     hashedFolder: Readonly<Omit<PackageState, 'hash'>>;
     linkMethod: LinkMethod;
 }>) {
-    const tempStorePath = join(storeDirPath, `.node-modules-link-${randomUUID()}.tmp`);
-    try {
+    return await withTempStorePath(storeDirPath, async (tempStorePath) => {
         await cloneFolder({
             sourcePath: packageDirPath,
             destinationPath: tempStorePath,
@@ -458,13 +950,27 @@ async function storePackage({
                   },
               }
             : undefined;
+    });
+}
+
+/** Calls `callback` with an unused path in the store, then removes whatever it left there. */
+async function withTempStorePath<Result>(
+    storeDirPath: string,
+    callback: (tempStorePath: string) => Promise<Result>,
+) {
+    const tempStorePath = join(storeDirPath, `.node-modules-link-${randomUUID()}.tmp`);
+    try {
+        return await callback(tempStorePath);
     } finally {
-        await rm(tempStorePath, {
-            force: true,
-            recursive: true,
-            maxRetries: 3,
-        });
+        await removeFolder(tempStorePath);
     }
+}
+
+function getPackageLinkMethod({
+    linkMethod,
+    isExcluded,
+}: Readonly<{linkMethod: LinkMethod; isExcluded: boolean}>) {
+    return isExcluded ? editableLinkMethods[linkMethod] : linkMethod;
 }
 
 /** Resolves to `false`, leaving `sourcePath` in place, when `destinationPath` already exists. */
@@ -591,11 +1097,7 @@ async function replaceFolder<const Result>({
                 tempPath,
                 oldPath,
             ].map(async (path) => {
-                await rm(path, {
-                    force: true,
-                    recursive: true,
-                    maxRetries: 3,
-                });
+                await removeFolder(path);
             }),
         );
     }
@@ -693,6 +1195,32 @@ async function cloneFolder({
             },
         );
     }
+}
+
+/** Whether `path` is within `parentPath`, and not `parentPath` itself. */
+function isInside({parentPath, path}: Readonly<{parentPath: string; path: string}>) {
+    const relativePath = relative(parentPath, path);
+    return !!relativePath && !relativePath.startsWith('..') && !isAbsolute(relativePath);
+}
+
+/**
+ * Same as `realpath`, but resolves a path that doesn't exist yet through its deepest existing
+ * ancestor.
+ */
+// The explicit return type is required because this function is recursive.
+async function realpathOfExisting(path: string): Promise<string> {
+    return (
+        (await catchMissingPath(async () => await realpath(path))) ??
+        join(await realpathOfExisting(dirname(path)), basename(path))
+    );
+}
+
+async function removeFolder(path: string) {
+    await rm(path, {
+        force: true,
+        recursive: true,
+        maxRetries: 3,
+    });
 }
 
 async function pathExists(path: string) {

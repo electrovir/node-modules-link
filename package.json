@@ -1,6 +1,6 @@
 {
     "name": "node-modules-link",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Deduplicate node_modules package folders across checkouts by cloning them from a shared store.",
     "keywords": [
         "node_modules",
