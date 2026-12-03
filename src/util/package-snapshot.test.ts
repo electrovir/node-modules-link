@@ -26,6 +26,12 @@ const copyFolderByMethod: Record<
             linkMethod: LinkMethod.Hardlink,
         });
     },
+    async [LinkMethod.Copy](paths) {
+        await linkFolder({
+            ...paths,
+            linkMethod: LinkMethod.Copy,
+        });
+    },
 };
 
 async function withPackageClone(

@@ -18,10 +18,11 @@ export enum EntryKind {
     Other = 'other',
 }
 
-/** Making a hardlink changes the ctime of the file it links to, so only clones keep it. */
+/** Making a hardlink changes the ctime of the file it links to, unlike cloning or copying it. */
 const keepsCtime: Record<LinkMethod, boolean> = {
     [LinkMethod.Clone]: true,
     [LinkMethod.Hardlink]: false,
+    [LinkMethod.Copy]: true,
 };
 
 /**
@@ -30,6 +31,13 @@ const keepsCtime: Record<LinkMethod, boolean> = {
  * @category Internal
  */
 export type PackageSnapshot = Awaited<ReturnType<typeof hashPackage>>;
+
+/**
+ * Matches every hash from {@link hashPackage}.
+ *
+ * @category Internal
+ */
+export const packageHashPattern = /^[\da-f]{64}$/;
 
 /**
  * Hashes every path, type, permission, symlink target, and file content in the folder, so two

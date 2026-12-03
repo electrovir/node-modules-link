@@ -27,9 +27,10 @@ describe(linkFolder.name, () => {
             await symlink('../index.js', join(sourcePath, 'lib', 'alias.js'));
             const sourceHash = (await hashPackage(sourcePath)).hash;
 
-            /** Hardlinks work on any volume, clones only where the volume supports them. */
+            /** Hardlinks and copies work on any volume, clones only where the volume supports them. */
             const linkMethods = removeDuplicates([
                 LinkMethod.Hardlink,
+                LinkMethod.Copy,
                 await detectLinkMethod(testDirPath),
             ]);
             const copyHashes = await Promise.all(
@@ -50,6 +51,10 @@ describe(linkFolder.name, () => {
             );
             assert.strictEquals(
                 (await lstat(join(testDirPath, LinkMethod.Hardlink, 'index.js'))).ino,
+                (await lstat(join(sourcePath, 'index.js'))).ino,
+            );
+            assert.notStrictEquals(
+                (await lstat(join(testDirPath, LinkMethod.Copy, 'index.js'))).ino,
                 (await lstat(join(sourcePath, 'index.js'))).ino,
             );
         } finally {

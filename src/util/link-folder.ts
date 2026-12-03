@@ -3,6 +3,7 @@ import {reflinkFile} from '@reflink/reflink';
 import {randomUUID} from 'node:crypto';
 import {
     chmod,
+    copyFile,
     link,
     lstat,
     mkdir,
@@ -16,7 +17,7 @@ import {join, relative} from 'node:path';
 import {entryBatchSize, mapInBatches} from './map-in-batches.js';
 
 /**
- * How {@link linkFolder} shares disk space between a folder and its copy.
+ * How {@link linkFolder} copies a folder's files.
  *
  * @category Internal
  */
@@ -32,6 +33,11 @@ export enum LinkMethod {
      * store. Deleting or replacing files (like npm installs do) stays separate.
      */
     Hardlink = 'hardlink',
+    /**
+     * Full copies that share no disk space, for folders that get edited in place (like excluded
+     * packages) on a volume that can't clone.
+     */
+    Copy = 'copy',
 }
 
 type SourceDestinationPaths = Readonly<{
@@ -49,6 +55,9 @@ const linkFileByMethod: Record<LinkMethod, (paths: SourceDestinationPaths) => Pr
     /* c8 ignore stop */
     async [LinkMethod.Hardlink]({sourcePath, destinationPath}) {
         await link(sourcePath, destinationPath);
+    },
+    async [LinkMethod.Copy]({sourcePath, destinationPath}) {
+        await copyFile(sourcePath, destinationPath);
     },
 };
 
@@ -83,7 +92,7 @@ export async function detectLinkMethod(dirPath: string) {
 }
 
 /**
- * Copies a folder without duplicating its file contents on disk, using the given {@link LinkMethod}.
+ * Copies a folder's files into a new folder using the given {@link LinkMethod}.
  *
  * @category Internal
  */
