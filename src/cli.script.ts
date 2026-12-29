@@ -125,6 +125,7 @@ try {
             }
             await unlinkPackages({
                 rootDirPath,
+                storeDirPath,
                 packageNames: args.packageNames,
             });
             log.success(`Unlinked ${args.packageNames.join(', ')}.`);

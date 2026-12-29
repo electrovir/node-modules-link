@@ -115,8 +115,8 @@ On a volume that can't clone (like ext4 or NTFS), node-modules-link builds each 
 
 ## The store
 
-The store is `~/.nmlink-store` unless set with `--store`. Store entries go in its `store` folder, and `populate`'s records in its `lockfile-snapshots` folder.
+The store is `~/.nmlink-store` unless set with `--store`. Store entries go in its `store` folder, `populate`'s records in its `lockfile-snapshots` folder, and folders still being written in its `tmp` folder. Writing them there keeps them out of your checkouts, where git and file watchers would see them.
 
-The store only grows: nothing removes package versions that no checkout uses anymore. Clones and hardlinks don't depend on the store after they're made, so deleting the whole store is always safe. The next run rebuilds it.
+The store only grows: nothing removes package versions that no checkout uses anymore. Clones and hardlinks don't depend on the store after they're made, so deleting the whole store is always safe. The next run rebuilds it. Interrupted or failed runs can leave folders in `tmp`, which you can delete when no run is in progress.
 
 Store entries are trusted by name, without rereading their contents, so anything that can write to the store can change the packages of every checkout that links from it. Keep the store writable only by you.

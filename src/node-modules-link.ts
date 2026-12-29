@@ -148,6 +148,11 @@ const packageBatchSize = 8;
 const lockfileSnapshotsDirName = 'lockfile-snapshots';
 /** Holds the store entries, so the store's other folders never share a directory with them. */
 const storeEntriesDirName = 'store';
+/**
+ * Holds folders still being written, on the store's volume so they can be renamed into place.
+ * Keeping them out of each checkout keeps git and file watchers from seeing them.
+ */
+const tempDirName = 'tmp';
 const lockfileSnapshotShape = defineShape([
     {
         /** Relative to the root, like `node_modules` or `packages/my-package/node_modules`. */
@@ -222,7 +227,8 @@ export async function nodeModulesLink({
     linkMethod,
     excludedPackageNames = [],
 }: Readonly<NodeModulesLinkParams>) {
-    const {absoluteStoreDirPath, storeEntriesDirPath} = await prepareStore(storeDirPath);
+    const {absoluteStoreDirPath, storeEntriesDirPath, tempDirPath} =
+        await prepareStore(storeDirPath);
     const resolvedLinkMethod = linkMethod ?? (await detectLinkMethod(storeEntriesDirPath));
     const nodeModulesDirPaths = await findNodeModulesDirPaths(rootDirPath);
     /** Npm can report workspace paths with or without the symlinks in `rootDirPath` resolved. */
@@ -262,6 +268,7 @@ export async function nodeModulesLink({
                         ...(await dedupePackage({
                             packageDirPath,
                             storeDirPath: storeEntriesDirPath,
+                            tempDirPath,
                             linkMethod: resolvedLinkMethod,
                             previousState: previousStates[relativePath],
                             isExcluded: excludedPackageDirPaths.includes(packageDirPath),
@@ -338,6 +345,7 @@ export async function nodeModulesLink({
                     nodeModulesDirPath,
                     packageDirPaths,
                     storeDirPath: storeEntriesDirPath,
+                    tempDirPath,
                 });
             }));
 
@@ -479,9 +487,17 @@ function warnOfMismatchedLockfile(rootDirPath: string) {
 async function prepareStore(storeDirPath: string) {
     const absoluteStoreDirPath = resolve(storeDirPath);
     const storeEntriesDirPath = join(absoluteStoreDirPath, storeEntriesDirName);
-    await mkdir(storeEntriesDirPath, {
-        recursive: true,
-    });
+    const tempDirPath = join(absoluteStoreDirPath, tempDirName);
+    await Promise.all(
+        [
+            storeEntriesDirPath,
+            tempDirPath,
+        ].map(async (dirPath) => {
+            await mkdir(dirPath, {
+                recursive: true,
+            });
+        }),
+    );
     await moveStoreEntries({
         sourceDirPath: absoluteStoreDirPath,
         storeEntriesDirPath,
@@ -496,6 +512,7 @@ async function prepareStore(storeDirPath: string) {
     return {
         absoluteStoreDirPath,
         storeEntriesDirPath,
+        tempDirPath,
     };
 }
 
@@ -539,12 +556,14 @@ async function storeSkeleton({
     nodeModulesDirPath,
     packageDirPaths,
     storeDirPath,
+    tempDirPath,
 }: Readonly<{
     nodeModulesDirPath: string;
     packageDirPaths: ReadonlyArray<string>;
     storeDirPath: string;
+    tempDirPath: string;
 }>) {
-    return await withTempStorePath(storeDirPath, async (tempStorePath) => {
+    return await withTempStorePath(tempDirPath, async (tempStorePath) => {
         await cp(nodeModulesDirPath, tempStorePath, {
             recursive: true,
             verbatimSymlinks: true,
@@ -584,7 +603,8 @@ export async function populateNodeModules({
     linkMethod,
 }: Readonly<Pick<NodeModulesLinkParams, 'rootDirPath' | 'storeDirPath' | 'linkMethod'>>) {
     const absoluteRootDirPath = resolve(rootDirPath);
-    const {absoluteStoreDirPath, storeEntriesDirPath} = await prepareStore(storeDirPath);
+    const {absoluteStoreDirPath, storeEntriesDirPath, tempDirPath} =
+        await prepareStore(storeDirPath);
     const lockfileHash = await hashLockfile(absoluteRootDirPath);
     if (!lockfileHash) {
         throw new Error(`No package-lock.json in '${absoluteRootDirPath}'.`);
@@ -663,6 +683,7 @@ export async function populateNodeModules({
             });
             await replaceFolder({
                 folderPath: nodeModulesDirPath,
+                tempDirPath,
                 async writeReplacement(tempPath) {
                     await cp(join(storeEntriesDirPath, skeletonHash), tempPath, {
                         recursive: true,
@@ -820,12 +841,14 @@ async function listPackageDirPaths(nodeModulesDirPath: string) {
 async function dedupePackage({
     packageDirPath,
     storeDirPath,
+    tempDirPath,
     previousState,
     linkMethod,
     isExcluded,
 }: Readonly<{
     packageDirPath: string;
     storeDirPath: string;
+    tempDirPath: string;
     linkMethod: LinkMethod;
     previousState: Readonly<PackageState> | undefined;
     /** Stores the folder as an editable copy and leaves the folder itself alone. */
@@ -855,6 +878,7 @@ async function dedupePackage({
         : await storePackage({
               packageDirPath,
               storeDirPath,
+              tempDirPath,
               snapshot,
               hashedFolder: {
                   inode: ino,
@@ -885,6 +909,7 @@ async function dedupePackage({
         (await replaceWithClone({
             packageDirPath,
             storePackagePath,
+            tempDirPath,
             hashedInode: ino,
             hash: snapshot.hash,
             linkMethod,
@@ -901,18 +926,20 @@ async function dedupePackage({
 async function storePackage({
     packageDirPath,
     storeDirPath,
+    tempDirPath,
     snapshot,
     hashedFolder,
     linkMethod,
 }: Readonly<{
     packageDirPath: string;
     storeDirPath: string;
+    tempDirPath: string;
     snapshot: Readonly<PackageSnapshot>;
     /** The folder that was hashed. */
     hashedFolder: Readonly<Omit<PackageState, 'hash'>>;
     linkMethod: LinkMethod;
 }>) {
-    return await withTempStorePath(storeDirPath, async (tempStorePath) => {
+    return await withTempStorePath(tempDirPath, async (tempStorePath) => {
         await cloneFolder({
             sourcePath: packageDirPath,
             destinationPath: tempStorePath,
@@ -955,10 +982,10 @@ async function storePackage({
 
 /** Calls `callback` with an unused path in the store, then removes whatever it left there. */
 async function withTempStorePath<Result>(
-    storeDirPath: string,
+    tempDirPath: string,
     callback: (tempStorePath: string) => Promise<Result>,
 ) {
-    const tempStorePath = join(storeDirPath, `.node-modules-link-${randomUUID()}.tmp`);
+    const tempStorePath = join(tempDirPath, randomUUID());
     try {
         return await callback(tempStorePath);
     } finally {
@@ -997,12 +1024,14 @@ async function renameUnlessPresent({
 async function replaceWithClone({
     packageDirPath,
     storePackagePath,
+    tempDirPath,
     hashedInode,
     hash,
     linkMethod,
 }: Readonly<{
     packageDirPath: string;
     storePackagePath: string;
+    tempDirPath: string;
     /** The inode of the folder that was hashed. */
     hashedInode: number;
     hash: string;
@@ -1010,6 +1039,7 @@ async function replaceWithClone({
 }>) {
     const clonedFolder = await replaceFolder({
         folderPath: packageDirPath,
+        tempDirPath,
         expectedInode: hashedInode,
         async writeReplacement(tempPath) {
             await cloneFolder({
@@ -1051,29 +1081,43 @@ async function replaceWithClone({
  */
 async function replaceFolder<const Result>({
     folderPath,
+    tempDirPath,
     expectedInode,
     writeReplacement,
 }: Readonly<
     {
         folderPath: string;
+        /** The store's folder for folders still being written. */
+        tempDirPath: string;
         writeReplacement: (tempPath: string) => Promise<Result>;
     } & PartialWithUndefined<{
         expectedInode: number;
     }>
 >) {
-    const tempPath = createTempSiblingPath({
-        path: folderPath,
-        suffix: 'tmp',
-    });
-    const oldPath = createTempSiblingPath({
-        path: folderPath,
-        suffix: 'old',
-    });
-
-    try {
-        const result = await writeReplacement(tempPath);
-        /** A folder can't be renamed over a non-empty folder, so the original is moved aside first. */
-        await rename(folderPath, oldPath);
+    return await withTempStorePath(tempDirPath, async (workDirPath) => {
+        const newPath = join(workDirPath, 'new');
+        const oldPath = join(workDirPath, 'old');
+        await mkdir(workDirPath);
+        const result = await writeReplacement(newPath);
+        try {
+            /**
+             * A folder can't be renamed over a non-empty folder, so the original is moved aside
+             * first.
+             */
+            await rename(folderPath, oldPath);
+            /* c8 ignore start: tests can't reach a second volume */
+        } catch (error) {
+            if (hasErrorCode(error, 'EXDEV')) {
+                throw new Error(
+                    `Failed to move '${folderPath}' into the store. The store must be on the same volume as every node_modules directory: pass the same --store or --config as your runs.`,
+                    {
+                        cause: error,
+                    },
+                );
+            }
+            throw error;
+        }
+        /* c8 ignore stop */
         /* c8 ignore start: only reachable when another process replaces the folder mid-run */
         if (expectedInode != undefined && (await lstat(oldPath)).ino !== expectedInode) {
             /** Npm installs replace whole package folders, so this keeps a newer install's folder. */
@@ -1082,7 +1126,7 @@ async function replaceFolder<const Result>({
         }
         /* c8 ignore stop */
         try {
-            await rename(tempPath, folderPath);
+            await rename(newPath, folderPath);
             /* c8 ignore start: only reachable when another process recreates the folder between renames */
         } catch (error) {
             await rename(oldPath, folderPath);
@@ -1091,16 +1135,7 @@ async function replaceFolder<const Result>({
         /* c8 ignore stop */
 
         return result;
-    } finally {
-        await Promise.all(
-            [
-                tempPath,
-                oldPath,
-            ].map(async (path) => {
-                await removeFolder(path);
-            }),
-        );
-    }
+    });
 }
 
 /**
@@ -1110,20 +1145,26 @@ async function replaceFolder<const Result>({
  * workspace's) that has it, and rejects if none do. The next {@link nodeModulesLink} run links it
  * again unless it's excluded with `excludedPackageNames`.
  *
+ * The new copies are written in the store first, so the store must be on the same volume, like for
+ * {@link nodeModulesLink}.
+ *
  * @category Main
  */
 export async function unlinkPackages({
     rootDirPath,
+    storeDirPath = defaultStoreDirPath,
     packageNames,
-}: Readonly<{
-    /** The same directory passed to {@link nodeModulesLink}. */
-    rootDirPath: string;
-    /**
-     * Package names (like `lodash` or `@types/node`), or paths within a `node_modules` directory
-     * for nested packages (like `eslint/node_modules/ajv`).
-     */
-    packageNames: ReadonlyArray<string>;
-}>) {
+}: Readonly<
+    Pick<NodeModulesLinkParams, 'storeDirPath'> & {
+        /** The same directory passed to {@link nodeModulesLink}. */
+        rootDirPath: string;
+        /**
+         * Package names (like `lodash` or `@types/node`), or paths within a `node_modules`
+         * directory for nested packages (like `eslint/node_modules/ajv`).
+         */
+        packageNames: ReadonlyArray<string>;
+    }
+>) {
     const nodeModulesDirPaths = await findNodeModulesDirPaths(rootDirPath);
     const packageDirPaths = (
         await Promise.all(
@@ -1143,11 +1184,13 @@ export async function unlinkPackages({
             }),
         )
     ).flat();
+    const {tempDirPath} = await prepareStore(storeDirPath);
 
     await Promise.all(
         packageDirPaths.map(async (packageDirPath) => {
             await replaceFolder({
                 folderPath: packageDirPath,
+                tempDirPath,
                 async writeReplacement(tempPath) {
                     /** New files, unlike hardlinks, so writes to them stay in this folder. */
                     await cp(packageDirPath, tempPath, {
@@ -1158,14 +1201,6 @@ export async function unlinkPackages({
             });
         }),
     );
-}
-
-/**
- * Dot-prefixed so {@link listPackageDirPaths} never treats a leftover from a crashed run as a
- * package.
- */
-function createTempSiblingPath({path, suffix}: Readonly<{path: string; suffix: string}>) {
-    return join(dirname(path), `.${basename(path)}.node-modules-link-${randomUUID()}.${suffix}`);
 }
 
 async function cloneFolder({

@@ -220,13 +220,19 @@ describe('cli.script.ts', () => {
     });
 
     it('unlinks packages', async () => {
-        const {exitCode, stdout, stderr} = await runCli([
+        const {exitCode, stdout, stderr, testDirEntries} = await runCli([
             'unlink',
             'package',
+            '--store',
+            'store',
         ]);
 
         assert.strictEquals(exitCode, 0, stderr);
         assert.isIn('Unlinked package.', stdout);
+        assert.deepEquals(testDirEntries, [
+            'node_modules',
+            'store',
+        ]);
     });
 
     it('fails to unlink without a package name', async () => {

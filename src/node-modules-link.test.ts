@@ -368,6 +368,7 @@ describe(nodeModulesLink.name, () => {
             const linkedInode = (await lstat(join(firstDirPath, 'shared', 'index.js'))).ino;
             await unlinkPackages({
                 rootDirPath,
+                storeDirPath,
                 packageNames: [
                     'shared',
                     '@scope/shared',
@@ -675,8 +676,9 @@ describe(nodeModulesLink.name, () => {
                     [PackageOutcome.Excluded]: 0,
                 },
             );
-            assert.deepEquals(await readdir(storeDirPath), [
+            assert.deepEquals((await readdir(storeDirPath)).toSorted(), [
                 'store',
+                'tmp',
             ]);
             assert.deepEquals(
                 (await readdir(join(storeDirPath, 'store'))).toSorted(),
@@ -712,10 +714,16 @@ describe(nodeModulesLink.name, () => {
 
     itWithPermissions('explains a store that clones cannot be written to', async () => {
         await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
-            await mkdir(join(storeDirPath, 'store'), {
-                recursive: true,
+            const storeFolderPaths = [
+                join(storeDirPath, 'store'),
+                join(storeDirPath, 'tmp'),
+            ];
+            await awaitedForEach(storeFolderPaths, async (folderPath) => {
+                await mkdir(folderPath, {
+                    recursive: true,
+                });
+                await chmod(folderPath, 0o555);
             });
-            await chmod(join(storeDirPath, 'store'), 0o555);
             try {
                 await assert.throws(
                     nodeModulesLink({
@@ -728,7 +736,9 @@ describe(nodeModulesLink.name, () => {
                     },
                 );
             } finally {
-                await chmod(join(storeDirPath, 'store'), 0o755);
+                await awaitedForEach(storeFolderPaths, async (folderPath) => {
+                    await chmod(folderPath, 0o755);
+                });
             }
         });
     });
@@ -991,6 +1001,53 @@ describe(populateNodeModules.name, () => {
             );
         });
     });
+
+    itWithPermissions(
+        'keeps the leftovers of an interrupted swap out of the checkout',
+        async () => {
+            await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
+                await writeLockAndInstallRecord({
+                    rootDirPath,
+                });
+                await nodeModulesLink({
+                    rootDirPath,
+                    storeDirPath,
+                });
+                /** Deleting the replaced `node_modules` fails, leaving it behind like a crashed run. */
+                const readOnlyDirPath = join(nodeModulesDirPaths[0], 'read-only');
+                await mkdir(readOnlyDirPath);
+                await writeFile(join(readOnlyDirPath, 'index.js'), '');
+                await chmod(readOnlyDirPath, 0o555);
+                const tempDirPath = join(storeDirPath, 'tmp');
+
+                try {
+                    await assert.throws(
+                        populateNodeModules({
+                            rootDirPath,
+                            storeDirPath,
+                        }),
+                        {
+                            matchMessage: 'read-only',
+                        },
+                    );
+
+                    assert.deepEquals((await readdir(rootDirPath)).toSorted(), [
+                        'node_modules',
+                        'package-lock.json',
+                        'package.json',
+                        'packages',
+                    ]);
+                    assert.isLengthExactly(await readdir(tempDirPath), 1);
+                } finally {
+                    await Promise.all(
+                        (await readdir(tempDirPath)).map(async (leftoverName) => {
+                            await chmod(join(tempDirPath, leftoverName, 'old', 'read-only'), 0o755);
+                        }),
+                    );
+                }
+            });
+        },
+    );
 
     it('rejects a snapshot whose store entries were deleted', async () => {
         await withTestDirs(async ({rootDirPath, nodeModulesDirPaths, storeDirPath}) => {
